@@ -1,0 +1,13 @@
+{
+  "name": "Ken Map",
+  "short_name": "Ken Map",
+  "description": "NYC map, saved places, and camera alerts",
+  "start_url": ".",
+  "scope": ".",
+  "display": "standalone",
+  "background_color": "#111827",
+  "theme_color": "#111827",
+  "icons": [
+    { "src": "ken-map-icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}

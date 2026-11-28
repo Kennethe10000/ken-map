@@ -1,0 +1,972 @@
+import * as maplibregl from "maplibre-gl";
+import "maplibre-gl/dist/maplibre-gl.css";
+import { Protocol } from "pmtiles";
+import { layers, namedFlavor } from "@protomaps/basemaps";
+import workerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url";
+
+maplibregl.setWorkerUrl(workerUrl);
+const protocol = new Protocol();
+maplibregl.addProtocol("pmtiles", protocol.tile);
+
+const PHONE_STATIC = import.meta.env.VITE_PHONE_STATIC === "true";
+const assetBase = new URL(import.meta.env.BASE_URL, document.baseURI).href;
+const assetUrl = (path) => `${assetBase}${path}`;
+const TILES = `pmtiles://${assetUrl("nyc.pmtiles")}`;
+
+const map = new maplibregl.Map({
+  container: "map",
+  center: [-73.84, 40.78],
+  zoom: 12,
+  style: {
+    version: 8,
+    glyphs: assetUrl("fonts/{fontstack}/{range}.pbf"),
+    sprite: assetUrl("sprites/dark"),
+    sources: {
+      protomaps: {
+        type: "vector",
+        url: TILES,
+        attribution: "© OpenStreetMap",
+      },
+    },
+    layers: layers("protomaps", namedFlavor("dark"), { lang: "en" }),
+  },
+});
+
+map.addControl(new maplibregl.NavigationControl());
+
+const geolocate = new maplibregl.GeolocateControl({
+  positionOptions: { enableHighAccuracy: true },
+  trackUserLocation: true,
+  showUserHeading: true,
+  showAccuracyCircle: true,
+});
+map.addControl(geolocate);
+
+map.on("load", () => geolocate.trigger());
+
+let userPos = null;
+geolocate.on("geolocate", (event) => {
+  userPos = { lat: event.coords.latitude, lon: event.coords.longitude };
+});
+
+async function getUserPosition() {
+  if (userPos) return userPos;
+  if (!navigator.geolocation) return null;
+
+  try {
+    const position = await new Promise((resolve, reject) => {
+      navigator.geolocation.getCurrentPosition(resolve, reject, {
+        enableHighAccuracy: true,
+        maximumAge: 10000,
+        timeout: 10000,
+      });
+    });
+    userPos = { lat: position.coords.latitude, lon: position.coords.longitude };
+    return userPos;
+  } catch {
+    return null;
+  }
+}
+
+function decodePolyline(shape) {
+  let index = 0;
+  let lat = 0;
+  let lon = 0;
+  const coordinates = [];
+
+  while (index < shape.length) {
+    const deltas = [];
+    for (let axis = 0; axis < 2; axis += 1) {
+      let byte;
+      let shift = 0;
+      let value = 0;
+      do {
+        byte = shape.charCodeAt(index) - 63;
+        index += 1;
+        value |= (byte & 0x1f) << shift;
+        shift += 5;
+      } while (byte >= 0x20);
+      deltas.push(value & 1 ? ~(value >> 1) : value >> 1);
+    }
+    lat += deltas[0];
+    lon += deltas[1];
+    coordinates.push([lon / 1e6, lat / 1e6]);
+  }
+
+  return coordinates;
+}
+
+const info = document.createElement("div");
+info.setAttribute("role", "status");
+info.style.cssText =
+  "position:absolute;top:60px;left:56px;padding:8px 12px;background:#000c;color:#fff;font:14px sans-serif;border-radius:6px;display:none;pointer-events:none";
+document.body.appendChild(info);
+
+map.on("load", () => {
+  map.addSource("route", {
+    type: "geojson",
+    data: { type: "FeatureCollection", features: [] },
+  });
+  map.addLayer({
+    id: "route-line",
+    type: "line",
+    source: "route",
+    layout: { "line-cap": "round", "line-join": "round" },
+    paint: { "line-color": "#3b9dff", "line-width": 6 },
+  });
+});
+
+const SETTING_DEFS = [
+  { key: "avoidTolls", label: "Avoid tolls", on: true, costingOption: "use_tolls" },
+  { key: "avoidHighways", label: "Avoid highways", on: false, costingOption: "use_highways" },
+  { key: "avoidFerries", label: "Avoid ferries", on: true, costingOption: "use_ferry" },
+];
+
+let savedSettings = {};
+try {
+  savedSettings = JSON.parse(localStorage.getItem("settings") || "{}") ?? {};
+} catch {
+  // Ignore invalid saved settings and use the defaults.
+}
+const settings = Object.fromEntries(
+  SETTING_DEFS.map(({ key, on }) => [
+    key,
+    typeof savedSettings[key] === "boolean" ? savedSettings[key] : on,
+  ]),
+);
+let lastDest = null;
+
+const panel = document.createElement("div");
+panel.setAttribute("role", "group");
+panel.setAttribute("aria-label", "Route settings");
+panel.style.cssText =
+  "position:absolute;bottom:30px;left:10px;padding:10px 14px;background:#000c;color:#fff;font:14px sans-serif;border-radius:6px";
+for (const def of SETTING_DEFS) {
+  if (PHONE_STATIC && def.key === "avoidFerries") continue;
+  const label = document.createElement("label");
+  label.style.cssText = "display:block;margin:4px 0;cursor:pointer";
+  const box = document.createElement("input");
+  box.type = "checkbox";
+  box.checked = settings[def.key];
+  box.addEventListener("change", () => {
+    settings[def.key] = box.checked;
+    localStorage.setItem("settings", JSON.stringify(settings));
+    if (lastDest && !PHONE_STATIC) routeTo(lastDest);
+    if (PHONE_STATIC && selectedPlace) {
+      const link = placeCard.querySelector("[data-apple-nav]");
+      if (link) link.href = appleMapsDirectionsUrl(selectedPlace);
+    }
+  });
+  label.append(box, " " + def.label);
+  panel.appendChild(label);
+}
+document.body.appendChild(panel);
+if (PHONE_STATIC) {
+  const note = document.createElement("div");
+  note.style.cssText = "margin-top:6px;font-size:11px;opacity:.8";
+  note.textContent = "Apple Maps will apply these if possible";
+  panel.appendChild(note);
+}
+
+let routeRequest = null;
+let routeSequence = 0;
+
+async function routeTo(destination) {
+  lastDest = destination;
+  if (PHONE_STATIC) {
+    info.style.display = "none";
+    return;
+  }
+  const sequence = ++routeSequence;
+  routeRequest?.abort();
+  info.style.display = "block";
+  info.textContent = "Getting location…";
+  const start = await getUserPosition();
+  if (sequence !== routeSequence) return;
+  if (!start) {
+    info.textContent = "No GPS fix yet";
+    return;
+  }
+
+  const controller = new AbortController();
+  routeRequest = controller;
+  info.textContent = "Finding route…";
+
+  const body = {
+    locations: [start, { lat: destination.lat, lon: destination.lng }],
+    costing: "auto",
+    costing_options: {
+      auto: Object.fromEntries(
+        SETTING_DEFS.map(({ key, costingOption }) => [costingOption, settings[key] ? 0 : 0.5]),
+      ),
+    },
+    units: "miles",
+  };
+
+  try {
+    const response = await fetch("/valhalla/route", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    if (!response.ok) throw new Error(`Routing returned ${response.status}`);
+
+    const { trip } = await response.json();
+    if (sequence !== routeSequence) return;
+    const coordinates = decodePolyline(trip.legs[0].shape);
+    map.getSource("route").setData({
+      type: "Feature",
+      geometry: { type: "LineString", coordinates },
+    });
+    info.textContent = `${trip.summary.length.toFixed(1)} mi · ${Math.round(trip.summary.time / 60)} min`;
+  } catch (error) {
+    if (sequence === routeSequence && error.name !== "AbortError") {
+      info.textContent = "Route failed. Check Valhalla.";
+    }
+  } finally {
+    if (routeRequest === controller) routeRequest = null;
+  }
+}
+
+let infoPopup = null;
+
+function showPopup(feature) {
+  const properties = feature.properties ?? {};
+  const isPlateReader = feature.layer.id === "alpr-dots";
+  const cameraTitles = {
+    speed: "Speed camera",
+    school_zone: "School-zone speed camera",
+    red_light: "Red-light camera",
+  };
+  const fields = isPlateReader
+    ? [
+        ["manufacturer", "Manufacturer"],
+        ["model", "Model"],
+        ["operator", "Operator"],
+        ["camera:mount", "Mount"],
+        ["camera:type", "Camera type"],
+        ["direction", "Direction"],
+        ["surveillance:zone", "Zone"],
+      ]
+    : [
+        ["name", "Location"],
+        ["direction", "Direction"],
+        ["speedLimit", "Posted limit"],
+        ["source", "Source"],
+      ];
+
+  const box = document.createElement("div");
+  box.style.cssText = "font:14px sans-serif;color:#111;max-width:260px";
+  const title = document.createElement("div");
+  title.style.cssText = "font-weight:bold;margin-bottom:6px";
+  title.textContent = isPlateReader
+    ? "Plate reader (ALPR)"
+    : cameraTitles[properties.kind] ?? "Traffic camera";
+  box.appendChild(title);
+
+  let details = 0;
+  for (const [key, label] of fields) {
+    const value = properties[key];
+    if (value === "" || value == null) continue;
+    const row = document.createElement("div");
+    row.textContent = `${label}: ${value}`;
+    box.appendChild(row);
+    details += 1;
+  }
+  if (!details) {
+    const row = document.createElement("div");
+    row.textContent = "No additional details mapped";
+    box.appendChild(row);
+  }
+
+  infoPopup?.remove();
+  infoPopup = new maplibregl.Popup({ maxWidth: "280px" })
+    .setLngLat(feature.geometry.coordinates)
+    .setDOMContent(box)
+    .addTo(map);
+}
+
+map.on("click", (event) => {
+  setMenuOpen(false);
+  const dotLayers = ["alpr-dots", "camera-dots"].filter((id) => map.getLayer(id));
+  const { x, y } = event.point;
+  const hits = dotLayers.length
+    ? map.queryRenderedFeatures([[x - 10, y - 10], [x + 10, y + 10]], { layers: dotLayers })
+    : [];
+  if (hits.length) {
+    showPopup(hits[0]);
+    return;
+  }
+  infoPopup?.remove();
+  infoPopup = null;
+  selectDestination(event.lngLat, "Dropped pin");
+});
+
+// --- Speed camera alerts ---
+let cameras = [];
+const CAMERA_KINDS = new Set(["speed", "school_zone", "red_light"]);
+const CAMERA_DIRECTION_DEGREES = { NB: 0, EB: 90, SB: 180, WB: 270 };
+
+map.on("load", async () => {
+  try {
+    const response = await fetch(assetUrl("cameras.json"));
+    if (!response.ok) throw new Error(`Camera data returned ${response.status}`);
+    const data = await response.json();
+    if (!Array.isArray(data.elements)) throw new Error("Invalid camera data");
+    cameras = data.elements
+      .filter((element) =>
+        CAMERA_KINDS.has(element.kind) &&
+        Number.isFinite(element.lat) &&
+        Number.isFinite(element.lon),
+      )
+      .map((element) => ({
+        id: element.id,
+        lat: element.lat,
+        lon: element.lon,
+        kind: element.kind,
+        name: element.name,
+        direction: element.direction,
+        speedLimit: element.speedLimit,
+        source: element.source,
+      }));
+  } catch (error) {
+    console.error("Could not load speed cameras:", error);
+    return;
+  }
+
+  map.addSource("cameras", {
+    type: "geojson",
+    attribution: 'Camera locations: <a href="https://speedcams.us/city/new-york/new-york/" target="_blank" rel="noopener">SpeedCams.us</a>',
+    data: {
+      type: "FeatureCollection",
+      features: cameras.map((camera) => ({
+        type: "Feature",
+        properties: {
+          kind: camera.kind,
+          name: camera.name,
+          direction: camera.direction,
+          speedLimit: camera.speedLimit,
+          source: camera.source,
+        },
+        geometry: { type: "Point", coordinates: [camera.lon, camera.lat] },
+      })),
+    },
+  });
+  map.addLayer({
+    id: "camera-dots",
+    type: "circle",
+    source: "cameras",
+    paint: {
+      "circle-radius": ["interpolate", ["linear"], ["zoom"], 10, 3, 14, 6],
+      "circle-color": ["match", ["get", "kind"], "red_light", "#ffb347", "#ff4d4d"],
+      "circle-stroke-color": "#fff",
+      "circle-stroke-width": 1,
+    },
+  });
+});
+
+const toRad = (degrees) => (degrees * Math.PI) / 180;
+
+function distanceM(from, to) {
+  const latDiff = toRad(to.lat - from.lat);
+  const lonDiff = toRad(to.lon - from.lon);
+  const h =
+    Math.sin(latDiff / 2) ** 2 +
+    Math.cos(toRad(from.lat)) * Math.cos(toRad(to.lat)) *
+      Math.sin(lonDiff / 2) ** 2;
+  return 2 * 6371000 * Math.asin(Math.sqrt(Math.min(1, h)));
+}
+
+function bearingDeg(from, to) {
+  const lonDiff = toRad(to.lon - from.lon);
+  const y = Math.sin(lonDiff) * Math.cos(toRad(to.lat));
+  const x =
+    Math.cos(toRad(from.lat)) * Math.sin(toRad(to.lat)) -
+    Math.sin(toRad(from.lat)) * Math.cos(toRad(to.lat)) * Math.cos(lonDiff);
+  return ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
+}
+
+let audioCtx = null;
+document.addEventListener("pointerdown", () => {
+  audioCtx ??= new AudioContext();
+  audioCtx.resume().catch((error) => console.warn("Sound is unavailable:", error));
+});
+
+function beep() {
+  if (!audioCtx || audioCtx.state !== "running") return;
+  for (const delay of [0, 0.25]) {
+    const oscillator = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    const start = audioCtx.currentTime + delay;
+    oscillator.frequency.value = 880;
+    gain.gain.setValueAtTime(0, start);
+    gain.gain.linearRampToValueAtTime(0.25, start + 0.01);
+    gain.gain.linearRampToValueAtTime(0, start + 0.15);
+    oscillator.connect(gain).connect(audioCtx.destination);
+    oscillator.start(start);
+    oscillator.stop(start + 0.15);
+    oscillator.onended = () => {
+      oscillator.disconnect();
+      gain.disconnect();
+    };
+  }
+}
+
+const banner = document.createElement("div");
+banner.setAttribute("role", "alert");
+banner.style.cssText =
+  "position:absolute;top:10px;left:50%;transform:translateX(-50%);padding:10px 18px;background:#c00;color:#fff;font:bold 16px sans-serif;border-radius:6px;display:none;pointer-events:none";
+document.body.appendChild(banner);
+
+const ALERT_RADIUS_M = 250;
+const COOLDOWN_MS = 5 * 60 * 1000;
+const MIN_ALERT_GAP_MS = 30 * 1000;
+const lastAlert = new Map();
+let lastAnyAlert = -Infinity;
+let hideTimer = null;
+
+function checkCameras(lat, lon, heading) {
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return false;
+  if (Date.now() - lastAnyAlert < MIN_ALERT_GAP_MS) return false;
+  const here = { lat, lon };
+  let closest = null;
+  let closestDistance = Infinity;
+
+  for (const camera of cameras) {
+    if (camera.kind === "red_light") continue;
+    const distance = distanceM(here, camera);
+    if (distance > ALERT_RADIUS_M) continue;
+    if (Number.isFinite(heading)) {
+      const difference = Math.abs(bearingDeg(here, camera) - heading);
+      if (Math.min(difference, 360 - difference) > 60) continue;
+      const direction = CAMERA_DIRECTION_DEGREES[camera.direction?.toUpperCase()];
+      if (direction != null) {
+        const approachDifference = Math.abs(direction - heading);
+        if (Math.min(approachDifference, 360 - approachDifference) > 60) continue;
+      }
+    }
+    if (Date.now() - (lastAlert.get(camera.id) ?? -Infinity) < COOLDOWN_MS) continue;
+    if (distance < closestDistance) {
+      closest = camera;
+      closestDistance = distance;
+    }
+  }
+
+  if (!closest) return false;
+  lastAlert.set(closest.id, Date.now());
+  lastAnyAlert = Date.now();
+  beep();
+  const label = closest.kind === "school_zone" ? "School-zone speed camera" : "Speed camera";
+  banner.textContent = `${label} ahead · ${Math.round(closestDistance)} m`;
+  banner.style.display = "block";
+  clearTimeout(hideTimer);
+  hideTimer = setTimeout(() => (banner.style.display = "none"), 6000);
+  return true;
+}
+
+geolocate.on("geolocate", (event) =>
+  checkCameras(event.coords.latitude, event.coords.longitude, event.coords.heading),
+);
+
+window.checkCameras = checkCameras;
+
+// --- Plate reader (ALPR) layer and alerts ---
+let alprs = [];
+
+map.on("load", async () => {
+  try {
+    const response = await fetch(assetUrl("alpr.json"));
+    if (!response.ok) throw new Error(`ALPR data returned ${response.status}`);
+    const data = await response.json();
+    if (!Array.isArray(data.elements)) throw new Error("Invalid ALPR data");
+    alprs = data.elements
+      .filter((element) =>
+        element.type === "node" &&
+        Number.isFinite(element.lat) &&
+        Number.isFinite(element.lon),
+      )
+      .map((element) => ({
+        id: element.id,
+        lat: element.lat,
+        lon: element.lon,
+        tags: element.tags ?? {},
+      }));
+  } catch (error) {
+    console.error("Could not load plate readers:", error);
+    return;
+  }
+
+  map.addSource("alpr", {
+    type: "geojson",
+    attribution: 'ALPR locations: <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© OpenStreetMap contributors</a>',
+    data: {
+      type: "FeatureCollection",
+      features: alprs.map((camera) => ({
+        type: "Feature",
+        properties: camera.tags,
+        geometry: { type: "Point", coordinates: [camera.lon, camera.lat] },
+      })),
+    },
+  });
+  map.addLayer({
+    id: "alpr-dots",
+    type: "circle",
+    source: "alpr",
+    paint: {
+      "circle-radius": ["interpolate", ["linear"], ["zoom"], 10, 3, 14, 6],
+      "circle-color": "#a855f7",
+      "circle-stroke-color": "#fff",
+      "circle-stroke-width": 1,
+    },
+  });
+});
+
+function alprBeep() {
+  if (!audioCtx || audioCtx.state !== "running") return;
+  const oscillator = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  const start = audioCtx.currentTime;
+  oscillator.frequency.value = 440;
+  gain.gain.setValueAtTime(0, start);
+  gain.gain.linearRampToValueAtTime(0.25, start + 0.02);
+  gain.gain.linearRampToValueAtTime(0, start + 0.4);
+  oscillator.connect(gain).connect(audioCtx.destination);
+  oscillator.start(start);
+  oscillator.stop(start + 0.4);
+  oscillator.onended = () => {
+    oscillator.disconnect();
+    gain.disconnect();
+  };
+}
+
+const alprBanner = document.createElement("div");
+alprBanner.setAttribute("role", "alert");
+alprBanner.style.cssText =
+  "position:absolute;top:60px;left:50%;transform:translateX(-50%);padding:10px 18px;background:#7c3aed;color:#fff;font:bold 16px sans-serif;border-radius:6px;display:none;pointer-events:none";
+document.body.appendChild(alprBanner);
+
+const ALPR_RADIUS_M = 200;
+const ALPR_GAP_MS = 20 * 1000;
+const ALPR_NODE_COOLDOWN_MS = 5 * 60 * 1000;
+let lastAlprAlert = -Infinity;
+const lastAlprById = new Map();
+let alprHideTimer = null;
+
+function checkAlpr(lat, lon, heading) {
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return false;
+  const now = Date.now();
+  if (now - lastAlprAlert < ALPR_GAP_MS) return false;
+
+  const here = { lat, lon };
+  let closest = null;
+  let closestDistance = Infinity;
+  for (const camera of alprs) {
+    const distance = distanceM(here, camera);
+    if (distance > ALPR_RADIUS_M) continue;
+    if (Number.isFinite(heading)) {
+      const difference = Math.abs(bearingDeg(here, camera) - heading);
+      if (Math.min(difference, 360 - difference) > 60) continue;
+    }
+    if (now - (lastAlprById.get(camera.id) ?? -Infinity) < ALPR_NODE_COOLDOWN_MS) continue;
+    if (distance < closestDistance) {
+      closest = camera;
+      closestDistance = distance;
+    }
+  }
+
+  if (!closest) return false;
+  lastAlprAlert = now;
+  lastAlprById.set(closest.id, now);
+  alprBeep();
+  alprBanner.textContent = `Mapped plate reader ahead · ${Math.round(closestDistance)} m`;
+  alprBanner.style.display = "block";
+  clearTimeout(alprHideTimer);
+  alprHideTimer = setTimeout(() => (alprBanner.style.display = "none"), 6000);
+  return true;
+}
+
+geolocate.on("geolocate", (event) =>
+  checkAlpr(event.coords.latitude, event.coords.longitude, event.coords.heading),
+);
+
+window.checkAlpr = checkAlpr;
+
+// --- Address search: only submit on Enter ---
+const searchForm = document.createElement("form");
+searchForm.setAttribute("role", "search");
+searchForm.style.cssText =
+  "position:absolute;top:10px;left:10px;width:300px;max-width:calc(100vw - 20px);z-index:5";
+
+const searchInput = document.createElement("input");
+searchInput.type = "search";
+searchInput.setAttribute("aria-label", "Search address");
+searchInput.autocomplete = "off";
+searchInput.placeholder = "Search address…";
+if (PHONE_STATIC) searchInput.placeholder = "Search with Apple Maps…";
+searchInput.style.cssText =
+  "flex:1;min-width:0;box-sizing:border-box;padding:10px 12px;font:16px sans-serif;border:none;border-radius:6px;background:#000c;color:#fff";
+
+const cancelButton = document.createElement("button");
+cancelButton.type = "button";
+cancelButton.setAttribute("aria-label", "Cancel route");
+cancelButton.title = "Cancel route";
+cancelButton.textContent = "×";
+cancelButton.style.cssText =
+  "flex:0 0 42px;border:0;border-radius:6px;background:#000c;color:#fff;font:26px sans-serif;cursor:pointer";
+
+const searchRow = document.createElement("div");
+searchRow.style.cssText = "display:flex;gap:6px";
+searchRow.append(searchInput, cancelButton);
+
+const searchResults = document.createElement("div");
+searchResults.style.cssText =
+  "display:none;margin-top:4px;max-height:50vh;overflow:auto;background:#000e;color:#fff;font:14px sans-serif;border-radius:6px";
+searchForm.append(searchRow, searchResults);
+document.body.appendChild(searchForm);
+
+const searchCache = new Map();
+let searchSequence = 0;
+let destMarker = null;
+
+cancelButton.addEventListener("click", () => {
+  routeSequence += 1;
+  routeRequest?.abort();
+  routeRequest = null;
+  lastDest = null;
+  map.getSource("route")?.setData({ type: "FeatureCollection", features: [] });
+  destMarker?.remove();
+  destMarker = null;
+  info.textContent = "";
+  info.style.display = "none";
+  searchSequence += 1;
+  searchInput.value = "";
+  searchResults.replaceChildren();
+  searchResults.style.display = "none";
+  placeCard.style.display = "none";
+  selectedPlace = null;
+});
+
+async function geocode(query) {
+  const key = query.toLowerCase();
+  if (searchCache.has(key)) return searchCache.get(key);
+  const response = await fetch(`/geocode/search?q=${encodeURIComponent(query)}`);
+  if (!response.ok) throw new Error(`Geocoder returned ${response.status}`);
+  const items = await response.json();
+  searchCache.set(key, items);
+  return items;
+}
+
+function showResults(items, message = "") {
+  searchResults.replaceChildren();
+  searchResults.style.display = "block";
+
+  if (message) {
+    const row = document.createElement("div");
+    row.style.padding = "10px 12px";
+    row.textContent = message;
+    searchResults.appendChild(row);
+  }
+
+  for (const item of items) {
+    const row = document.createElement("button");
+    row.type = "button";
+    row.style.cssText =
+      "display:block;width:100%;padding:10px 12px;text-align:left;cursor:pointer;border:0;border-top:1px solid #fff3;background:transparent;color:#fff;font:14px sans-serif";
+    row.textContent = item.display_name;
+    row.addEventListener("click", () => {
+      const dest = new maplibregl.LngLat(item.lon, item.lat);
+      selectDestination(dest, item.display_name, true);
+    });
+    searchResults.appendChild(row);
+  }
+
+  const credit = document.createElement("div");
+  credit.style.cssText = "padding:6px 12px;font-size:11px;opacity:.7";
+  credit.textContent = "Search © OpenStreetMap contributors";
+  searchResults.appendChild(credit);
+}
+
+searchForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const query = searchInput.value.trim().replace(/\s+/g, " ");
+  if (!query) return;
+  if (PHONE_STATIC) {
+    window.location.href = `https://maps.apple.com/search?query=${encodeURIComponent(query)}`;
+    return;
+  }
+  const sequence = ++searchSequence;
+  showResults([], "Searching…");
+  try {
+    const items = await geocode(query);
+    if (sequence === searchSequence) showResults(items, items.length ? "" : "No results");
+  } catch {
+    if (sequence === searchSequence) showResults([], "Offline search unavailable. Start the geocoder server.");
+  }
+});
+
+// --- Favorites menu and selected place card ---
+const FAVORITES_KEY = "favorites";
+const HEART_SVG = '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>';
+
+function loadFavorites() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(FAVORITES_KEY) || "[]");
+    return Array.isArray(saved)
+      ? saved.filter((place) =>
+          typeof place.name === "string" &&
+          Number.isFinite(place.lat) && Number.isFinite(place.lon),
+        )
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveFavorites(favorites) {
+  try {
+    localStorage.setItem(FAVORITES_KEY, JSON.stringify(favorites));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function sameSpot(a, b) {
+  return Math.abs(a.lat - b.lat) < 0.000001 && Math.abs(a.lon - b.lon) < 0.000001;
+}
+
+const menuButton = document.createElement("button");
+menuButton.type = "button";
+menuButton.textContent = "☰";
+menuButton.setAttribute("aria-label", "Menu");
+menuButton.setAttribute("aria-expanded", "false");
+menuButton.setAttribute("aria-controls", "favorites-menu");
+menuButton.style.cssText =
+  "position:absolute;top:60px;left:10px;width:38px;height:38px;border:0;border-radius:6px;background:#000c;color:#fff;font-size:20px;cursor:pointer;z-index:5";
+
+const menu = document.createElement("div");
+menu.id = "favorites-menu";
+menu.style.cssText =
+  "position:absolute;top:104px;left:10px;display:none;width:260px;max-width:calc(100vw - 20px);background:#000e;color:#fff;font:15px sans-serif;border-radius:6px;overflow:hidden;z-index:5";
+
+const favoritesButton = document.createElement("button");
+favoritesButton.type = "button";
+favoritesButton.setAttribute("aria-expanded", "false");
+favoritesButton.setAttribute("aria-controls", "favorites-list");
+favoritesButton.style.cssText =
+  "display:flex;align-items:center;gap:10px;width:100%;padding:12px 14px;border:0;background:none;color:#fff;text-align:left;font:15px sans-serif;cursor:pointer";
+favoritesButton.innerHTML = `${HEART_SVG}<span>Favorites</span>`;
+
+const favoritesList = document.createElement("div");
+favoritesList.id = "favorites-list";
+favoritesList.style.cssText =
+  "display:none;border-top:1px solid #fff3;max-height:40vh;overflow-y:auto";
+menu.append(favoritesButton, favoritesList);
+document.body.append(menuButton, menu);
+
+function setMenuOpen(open) {
+  menu.style.display = open ? "block" : "none";
+  menuButton.setAttribute("aria-expanded", String(open));
+}
+
+menuButton.addEventListener("click", () => setMenuOpen(menu.style.display === "none"));
+favoritesButton.addEventListener("click", () => {
+  const open = favoritesList.style.display === "none";
+  if (open) renderFavorites();
+  favoritesList.style.display = open ? "block" : "none";
+  favoritesButton.setAttribute("aria-expanded", String(open));
+});
+
+function renderFavorites() {
+  favoritesList.replaceChildren();
+  const favorites = loadFavorites();
+  if (!favorites.length) {
+    const empty = document.createElement("div");
+    empty.style.cssText = "padding:12px 14px;opacity:.7";
+    empty.textContent = "No favorites yet";
+    favoritesList.appendChild(empty);
+    return;
+  }
+
+  favorites.forEach((favorite, index) => {
+    const row = document.createElement("div");
+    row.style.cssText =
+      "display:flex;align-items:center;gap:8px;border-top:1px solid #fff2";
+    const destinationButton = document.createElement("button");
+    destinationButton.type = "button";
+    destinationButton.textContent = favorite.name;
+    destinationButton.style.cssText =
+      "flex:1;min-width:0;padding:10px 14px;border:0;background:none;color:#fff;text-align:left;font:14px sans-serif;cursor:pointer";
+    destinationButton.addEventListener("click", () => {
+      setMenuOpen(false);
+      selectDestination(new maplibregl.LngLat(favorite.lon, favorite.lat), favorite.name, true);
+    });
+
+    const removeButton = document.createElement("button");
+    removeButton.type = "button";
+    removeButton.textContent = "×";
+    removeButton.setAttribute("aria-label", `Remove ${favorite.name} from favorites`);
+    removeButton.style.cssText =
+      "flex:0 0 40px;border:0;background:none;color:#fff;font:22px sans-serif;cursor:pointer";
+    removeButton.addEventListener("click", () => {
+      const updated = loadFavorites();
+      updated.splice(index, 1);
+      if (saveFavorites(updated)) {
+        renderFavorites();
+        updateFavoriteButton();
+      }
+    });
+    row.append(destinationButton, removeButton);
+    favoritesList.appendChild(row);
+  });
+}
+
+const placeCard = document.createElement("div");
+placeCard.className = "place-card";
+placeCard.style.cssText =
+  "position:absolute;bottom:30px;left:50%;transform:translateX(-50%);width:300px;max-width:calc(100% - 20px);box-sizing:border-box;padding:12px 14px;background:#fff;color:#111;font:14px sans-serif;border-radius:8px;box-shadow:0 2px 10px #0006;display:none;z-index:5";
+document.body.appendChild(placeCard);
+
+let selectedPlace = null;
+let favoriteButton = null;
+
+function appleMapsDirectionsUrl(place) {
+  const params = new URLSearchParams({
+    destination: `${place.lat},${place.lon}`,
+    mode: "driving",
+  });
+  const avoid = [];
+  if (settings.avoidTolls) avoid.push("tolls");
+  if (settings.avoidHighways) avoid.push("highways");
+  if (avoid.length) params.set("avoid", avoid.join(","));
+  return `https://maps.apple.com/directions?${params}`;
+}
+
+function updateFavoriteButton() {
+  if (!favoriteButton || !selectedPlace) return;
+  favoriteButton.textContent = loadFavorites().some((favorite) => sameSpot(favorite, selectedPlace))
+    ? "♥ Saved to favorites"
+    : "♡ Add to favorites";
+}
+
+function showPlaceCard(destination, name) {
+  selectedPlace = { lat: destination.lat, lon: destination.lng, name };
+  const [title, ...addressParts] = name.split(", ");
+  placeCard.replaceChildren();
+
+  const closeButton = document.createElement("button");
+  closeButton.type = "button";
+  closeButton.textContent = "×";
+  closeButton.setAttribute("aria-label", "Close place card");
+  closeButton.style.cssText =
+    "position:absolute;top:6px;right:8px;border:0;background:none;color:#111;font:22px sans-serif;cursor:pointer";
+  closeButton.addEventListener("click", () => { placeCard.style.display = "none"; });
+
+  const titleElement = document.createElement("div");
+  titleElement.style.cssText = "font-weight:bold;font-size:16px;margin-right:24px";
+  titleElement.textContent = title;
+  placeCard.append(closeButton, titleElement);
+
+  if (addressParts.length) {
+    const addressElement = document.createElement("div");
+    addressElement.textContent = addressParts.join(", ");
+    placeCard.appendChild(addressElement);
+  }
+
+  const coordinates = document.createElement("div");
+  coordinates.style.cssText = "opacity:.65;margin-top:4px";
+  coordinates.textContent = `${selectedPlace.lat.toFixed(5)}, ${selectedPlace.lon.toFixed(5)}`;
+  placeCard.appendChild(coordinates);
+
+  if (userPos) {
+    const distance = document.createElement("div");
+    distance.style.opacity = ".65";
+    distance.textContent =
+      `${(distanceM(userPos, selectedPlace) / 1609.34).toFixed(1)} mi away (straight line)`;
+    placeCard.appendChild(distance);
+  }
+
+  favoriteButton = document.createElement("button");
+  favoriteButton.type = "button";
+  favoriteButton.style.cssText =
+    "margin-top:10px;padding:8px 12px;border:1px solid #ccc;border-radius:6px;background:#f5f5f5;font:14px sans-serif;cursor:pointer";
+  favoriteButton.addEventListener("click", () => {
+    const favorites = loadFavorites();
+    const index = favorites.findIndex((favorite) => sameSpot(favorite, selectedPlace));
+    if (index >= 0) {
+      favorites.splice(index, 1);
+      if (saveFavorites(favorites)) {
+        updateFavoriteButton();
+        renderFavorites();
+      }
+      return;
+    }
+
+    const save = (label) => {
+      favorites.push({ name: label, lat: selectedPlace.lat, lon: selectedPlace.lon });
+      if (saveFavorites(favorites)) {
+        updateFavoriteButton();
+        renderFavorites();
+      }
+    };
+    if (selectedPlace.name !== "Dropped pin") {
+      save(selectedPlace.name);
+      return;
+    }
+
+    const nameForm = document.createElement("form");
+    nameForm.style.cssText = "display:flex;gap:6px;margin-top:10px";
+    const nameInput = document.createElement("input");
+    nameInput.type = "text";
+    nameInput.value = "Dropped pin";
+    nameInput.setAttribute("aria-label", "Favorite name");
+    nameInput.style.cssText = "flex:1;min-width:0;padding:7px;border:1px solid #ccc;border-radius:6px;font:14px sans-serif";
+    const saveButton = document.createElement("button");
+    saveButton.type = "submit";
+    saveButton.textContent = "Save";
+    saveButton.style.cssText = "border:0;border-radius:6px;background:#2563eb;color:#fff;padding:7px 10px;cursor:pointer";
+    const cancelNameButton = document.createElement("button");
+    cancelNameButton.type = "button";
+    cancelNameButton.textContent = "Cancel";
+    cancelNameButton.style.cssText = "border:0;border-radius:6px;background:#eee;padding:7px 10px;cursor:pointer";
+    const closeNameForm = () => {
+      nameForm.remove();
+      favoriteButton.style.display = "block";
+    };
+    cancelNameButton.addEventListener("click", closeNameForm);
+    nameForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      save(nameInput.value.trim() || "Dropped pin");
+      closeNameForm();
+    });
+    nameForm.append(nameInput, saveButton, cancelNameButton);
+    favoriteButton.style.display = "none";
+    placeCard.appendChild(nameForm);
+    nameInput.focus();
+  });
+  updateFavoriteButton();
+  placeCard.appendChild(favoriteButton);
+  if (PHONE_STATIC) {
+    const navigateLink = document.createElement("a");
+    navigateLink.dataset.appleNav = "";
+    navigateLink.textContent = "Navigate with Apple Maps";
+    navigateLink.style.cssText =
+      "display:block;margin-top:8px;padding:10px 12px;border-radius:6px;background:#2563eb;color:#fff;text-align:center;text-decoration:none;font:bold 14px sans-serif";
+    navigateLink.href = appleMapsDirectionsUrl(selectedPlace);
+    placeCard.appendChild(navigateLink);
+  }
+  placeCard.style.display = "block";
+}
+
+function selectDestination(destination, name, flyTo = false) {
+  searchSequence += 1;
+  searchResults.replaceChildren();
+  searchResults.style.display = "none";
+  searchInput.value = name === "Dropped pin" ? "" : name;
+  destMarker?.remove();
+  destMarker = new maplibregl.Marker({ color: "#22c55e" }).setLngLat(destination).addTo(map);
+  if (flyTo) map.flyTo({ center: destination, zoom: 15 });
+  showPlaceCard(destination, name);
+  routeTo(destination);
+}

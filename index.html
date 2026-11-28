@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <meta name="theme-color" content="#111827" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="Ken Map" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Ken Map</title>
+    <style>
+      html, body, #map { margin: 0; height: 100%; }
+      @media (max-width: 650px) {
+        .place-card { bottom: 145px !important; }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="map"></div>
+    <script type="module" src="./src/main.js"></script>
+  </body>
+</html>

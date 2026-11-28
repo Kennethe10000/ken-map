@@ -1,0 +1,21 @@
+{
+  "name": "ken-map",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "build:phone": "vite build --mode phone",
+    "preview": "vite preview",
+    "update:cameras": "node scripts/update-cameras.mjs"
+  },
+  "devDependencies": {
+    "vite": "^8.4.0"
+  },
+  "dependencies": {
+    "@protomaps/basemaps": "^5.7.2",
+    "maplibre-gl": "^6.20.0",
+    "pmtiles": "^4.5.0"
+  }
+}
