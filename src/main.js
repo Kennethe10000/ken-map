@@ -50,7 +50,13 @@ const geolocate = new maplibregl.GeolocateControl({
 map.addControl(geolocate);
 
 let geolocateFollowing = false;
-geolocate.on("trackuserlocationstart", () => { geolocateFollowing = true; });
+geolocate.on("trackuserlocationstart", () => {
+  geolocateFollowing = true;
+  if (navActive) {
+    navCameraFollowing = true;
+    followDrivingCamera(true);
+  }
+});
 geolocate.on("trackuserlocationend", () => { geolocateFollowing = false; });
 map.on("load", () => {
   geolocate.trigger();
@@ -175,6 +181,10 @@ async function getUserPosition(force = false) {
     userPos = { lat: position.coords.latitude, lon: position.coords.longitude };
     userPosAt = Date.now();
     lastLocationError = null;
+    gpsHeading = Number.isFinite(position.coords.heading) ? position.coords.heading : null;
+    renderHeading();
+    animateDrivingCar();
+    followDrivingCamera();
     return userPos;
   } catch (error) {
     lastLocationError = error;
@@ -449,6 +459,33 @@ let carMarker = null;
 let carPosition = null;
 let carHeading = null;
 let carFrame = null;
+let navCameraFollowing = false;
+let drivingCameraStarted = false;
+
+function followDrivingCamera(force = false) {
+  if (!navActive || !userPos || (!navCameraFollowing && !force)) return;
+  const target = {
+    center: [userPos.lon, userPos.lat],
+    zoom: 16.5,
+    pitch: 52,
+    bearing: Number.isFinite(carHeading) ? carHeading : map.getBearing(),
+    offset: [0, Math.min(85, map.getContainer().clientHeight * 0.12)],
+  };
+  if (!drivingCameraStarted || force) {
+    drivingCameraStarted = true;
+    map.flyTo({ ...target, duration: 1400 });
+  } else {
+    map.easeTo({
+      ...target,
+      duration: 1100,
+      easing: (fraction) => fraction * (2 - fraction),
+    });
+  }
+}
+
+map.on("dragstart", () => {
+  if (navActive) navCameraFollowing = false;
+});
 
 function updateCarHeading() {
   if (!carMarker) return;
@@ -497,7 +534,10 @@ function hideDrivingCar() {
 }
 
 map.on("rotate", updateCarHeading);
-geolocate.on("geolocate", () => animateDrivingCar());
+geolocate.on("geolocate", () => {
+  animateDrivingCar();
+  followDrivingCamera();
+});
 
 const navPanel = document.createElement("div");
 navPanel.setAttribute("role", "status");
@@ -508,7 +548,15 @@ navInstruction.style.cssText = "font-weight:bold;font-size:18px";
 const navDetails = document.createElement("div");
 navDetails.style.cssText = "font-size:13px;margin-top:5px;opacity:.85";
 const navButtons = document.createElement("div");
-navButtons.style.cssText = "display:flex;gap:8px;margin-top:10px";
+navButtons.style.cssText = "display:flex;flex-wrap:wrap;gap:8px;margin-top:10px";
+const recenterButton = document.createElement("button");
+recenterButton.type = "button";
+recenterButton.textContent = "Recenter";
+recenterButton.style.cssText = "padding:7px 10px;border:0;border-radius:6px;background:#2563eb;color:#fff";
+recenterButton.addEventListener("click", () => {
+  navCameraFollowing = true;
+  followDrivingCamera(true);
+});
 const voiceButton = document.createElement("button");
 voiceButton.type = "button";
 voiceButton.textContent = "Mute voice";
@@ -523,7 +571,7 @@ stopButton.type = "button";
 stopButton.textContent = "Stop navigation";
 stopButton.style.cssText = "padding:7px 10px;border:0;border-radius:6px;background:#e24b4b;color:#fff";
 stopButton.addEventListener("click", () => cancelButton.click());
-navButtons.append(voiceButton, stopButton);
+navButtons.append(recenterButton, voiceButton, stopButton);
 const navCredit = document.createElement("div");
 navCredit.style.cssText = "font-size:11px;margin-top:8px;opacity:.7";
 navCredit.append("Routing © OpenStreetMap contributors · ");
@@ -826,7 +874,10 @@ geolocate.on("geolocate", (event) => updateNavigation(event.coords.accuracy));
 
 function startNavigation() {
   navActive = true;
+  navCameraFollowing = true;
+  drivingCameraStarted = false;
   animateDrivingCar(true);
+  followDrivingCamera();
   lastRerouteAt = Date.now();
   spokenManeuver = -1;
   spokenApproach = -1;
@@ -1260,7 +1311,10 @@ let destMarker = null;
 cancelButton.addEventListener("click", () => {
   gpsRetryButton.style.display = "none";
   navActive = false;
+  navCameraFollowing = false;
+  drivingCameraStarted = false;
   hideDrivingCar();
+  map.easeTo({ pitch: 0, bearing: 0, duration: 650 });
   navPanel.style.display = "none";
   panel.style.display = "block";
   stopVoice();
@@ -1613,6 +1667,10 @@ function showPlaceCard(destination, name) {
 function selectDestination(destination, name, flyTo = false) {
   gpsRetryButton.style.display = "none";
   navActive = false;
+  navCameraFollowing = false;
+  drivingCameraStarted = false;
+  hideDrivingCar();
+  map.easeTo({ pitch: 0, bearing: 0, duration: 650 });
   navPanel.style.display = "none";
   panel.style.display = "block";
   stopVoice();
