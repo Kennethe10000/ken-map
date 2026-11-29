@@ -184,6 +184,7 @@ async function getUserPosition(force = false) {
     gpsHeading = Number.isFinite(position.coords.heading) ? position.coords.heading : null;
     renderHeading();
     animateDrivingCar();
+    updateDestinationMarker();
     followDrivingCamera();
     return userPos;
   } catch (error) {
@@ -491,7 +492,10 @@ function followDrivingCamera(force = false) {
 }
 
 map.on("dragstart", () => {
-  if (navActive) navCameraFollowing = false;
+  if (navActive) {
+    navCameraFollowing = false;
+    updateDestinationMarker();
+  }
 });
 
 function updateCarHeading() {
@@ -543,6 +547,7 @@ function hideDrivingCar() {
 map.on("rotate", updateCarHeading);
 geolocate.on("geolocate", () => {
   animateDrivingCar();
+  updateDestinationMarker();
   followDrivingCamera();
 });
 
@@ -562,6 +567,7 @@ recenterButton.textContent = "Recenter";
 recenterButton.style.cssText = "padding:7px 10px;border:0;border-radius:6px;background:#2563eb;color:#fff";
 recenterButton.addEventListener("click", () => {
   navCameraFollowing = true;
+  updateDestinationMarker();
   followDrivingCamera(true);
 });
 const voiceButton = document.createElement("button");
@@ -879,10 +885,19 @@ function updateNavigation(accuracy = 0) {
 
 geolocate.on("geolocate", (event) => updateNavigation(event.coords.accuracy));
 
+function updateDestinationMarker() {
+  if (!destMarker) return;
+  const nearDestination = userPos && lastDest &&
+    distanceM(userPos, { lat: lastDest.lat, lon: lastDest.lng }) < 500;
+  destMarker.getElement().style.visibility =
+    navActive && navCameraFollowing && !nearDestination ? "hidden" : "";
+}
+
 function startNavigation() {
   navActive = true;
   navCameraFollowing = true;
   drivingCameraStarted = false;
+  updateDestinationMarker();
   animateDrivingCar(true);
   followDrivingCamera();
   lastRerouteAt = Date.now();
