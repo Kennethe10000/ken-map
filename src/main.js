@@ -37,7 +37,6 @@ map.addControl(new maplibregl.NavigationControl());
 const geolocate = new maplibregl.GeolocateControl({
   positionOptions: { enableHighAccuracy: true },
   trackUserLocation: true,
-  showUserHeading: true,
   showAccuracyCircle: true,
 });
 map.addControl(geolocate);
@@ -45,8 +44,89 @@ map.addControl(geolocate);
 map.on("load", () => geolocate.trigger());
 
 let userPos = null;
+let compassHeading = null;
+let compassUpdatedAt = 0;
+let gpsHeading = null;
+let headingMarker = null;
+let headingCone = null;
+
+function renderHeading() {
+  if (!userPos) return;
+  const heading = Date.now() - compassUpdatedAt < 5000 ? compassHeading : gpsHeading;
+  if (!Number.isFinite(heading)) {
+    headingMarker?.getElement().style.setProperty("display", "none");
+    return;
+  }
+  if (!headingMarker) {
+    const element = document.createElement("div");
+    element.className = "heading-marker";
+    headingCone = document.createElement("div");
+    headingCone.className = "heading-cone";
+    const dot = document.createElement("div");
+    dot.className = "heading-dot";
+    element.append(headingCone, dot);
+    headingMarker = new maplibregl.Marker({ element, anchor: "center" }).addTo(map);
+  }
+  headingMarker.getElement().style.removeProperty("display");
+  headingMarker.setLngLat([userPos.lon, userPos.lat]);
+  headingCone.style.transform = `rotate(${heading - map.getBearing()}deg)`;
+}
+
+map.on("rotate", renderHeading);
+
+function onOrientation(event) {
+  let heading = event.webkitCompassHeading;
+  if (!Number.isFinite(heading) && event.absolute && Number.isFinite(event.alpha)) {
+    heading = 360 - event.alpha;
+  }
+  if (!Number.isFinite(heading)) return;
+  compassHeading = (heading + 360) % 360;
+  compassUpdatedAt = Date.now();
+  renderHeading();
+}
+
+const compassControl = {
+  onAdd() {
+    const group = document.createElement("div");
+    group.className = "maplibregl-ctrl maplibregl-ctrl-group";
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "compass-button";
+    button.textContent = "N";
+    button.title = "Turn on direction glow";
+    button.setAttribute("aria-label", "Turn on compass direction glow");
+    button.setAttribute("aria-pressed", "false");
+    button.addEventListener("click", async () => {
+      try {
+        if (typeof DeviceOrientationEvent === "undefined") throw new Error("No compass sensor");
+        if (typeof DeviceOrientationEvent.requestPermission === "function") {
+          const permission = await DeviceOrientationEvent.requestPermission(true);
+          if (permission !== "granted") throw new Error("Compass permission denied");
+        }
+        window.addEventListener("deviceorientation", onOrientation);
+        window.addEventListener("deviceorientationabsolute", onOrientation);
+        button.setAttribute("aria-pressed", "true");
+        button.title = "Direction glow is on";
+        button.setAttribute("aria-label", "Compass direction glow is on");
+      } catch (error) {
+        button.title = error.message;
+        button.setAttribute("aria-label", error.message);
+      }
+    });
+    group.appendChild(button);
+    return group;
+  },
+  onRemove() {
+    window.removeEventListener("deviceorientation", onOrientation);
+    window.removeEventListener("deviceorientationabsolute", onOrientation);
+  },
+};
+map.addControl(compassControl, "top-right");
+
 geolocate.on("geolocate", (event) => {
   userPos = { lat: event.coords.latitude, lon: event.coords.longitude };
+  gpsHeading = Number.isFinite(event.coords.heading) ? event.coords.heading : null;
+  renderHeading();
 });
 
 async function getUserPosition() {

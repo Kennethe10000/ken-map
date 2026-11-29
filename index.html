@@ -11,6 +11,21 @@
     <title>Ken Map</title>
     <style>
       html, body, #map { margin: 0; height: 100%; }
+      .heading-marker { width: 160px; height: 160px; pointer-events: none; }
+      .heading-cone { position: absolute; inset: 0; transform-origin: center; }
+      .heading-cone::before, .heading-cone::after {
+        content: ""; position: absolute; inset: 0;
+        clip-path: polygon(50% 50%, 12% 0, 88% 0);
+        background: radial-gradient(circle at 50% 50%, rgba(51, 151, 255, .52), rgba(51, 151, 255, .3) 35%, rgba(51, 151, 255, 0) 72%);
+      }
+      .heading-cone::before { filter: blur(9px); }
+      .heading-dot {
+        position: absolute; left: 50%; top: 50%; width: 16px; height: 16px;
+        transform: translate(-50%, -50%); border: 3px solid white; border-radius: 50%;
+        background: #3296ff; box-shadow: 0 0 8px #3296ff;
+      }
+      .compass-button { font: bold 17px sans-serif; color: #1769c2; }
+      .compass-button[aria-pressed="true"] { background: #dcebff; }
       @media (max-width: 650px) {
         .place-card { bottom: 145px !important; }
       }
