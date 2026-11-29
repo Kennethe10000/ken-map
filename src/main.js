@@ -44,6 +44,12 @@ map.addControl(geolocate);
 let geolocateFollowing = false;
 geolocate.on("trackuserlocationstart", () => { geolocateFollowing = true; });
 geolocate.on("trackuserlocationend", () => { geolocateFollowing = false; });
+map.on("load", () => {
+  geolocate.trigger();
+  setTimeout(() => {
+    if (!userPos && !lastLocationError) showLocationFailure();
+  }, 30000);
+});
 
 let userPos = null;
 let userPosAt = 0;
@@ -224,23 +230,6 @@ function showLocationFailure() {
     navDetails.textContent = "Tap Try GPS again after checking location access";
   }
 }
-
-map.on("load", async () => {
-  try {
-    const permission = await navigator.permissions?.query({ name: "geolocation" });
-    if (permission?.state === "granted") {
-      geolocate.trigger();
-      return;
-    }
-    if (permission?.state === "denied") {
-      lastLocationError = { code: 1 };
-      showLocationFailure();
-      return;
-    }
-  } catch { /* Safari may not expose the geolocation permission state. */ }
-  info.style.display = "block";
-  info.textContent = "Tap the location button at top right to enable GPS.";
-});
 
 map.on("load", () => {
   map.addSource("route", {
