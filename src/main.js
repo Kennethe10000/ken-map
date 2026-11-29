@@ -3,6 +3,13 @@ import "maplibre-gl/dist/maplibre-gl.css";
 import { Protocol } from "pmtiles";
 import { layers, namedFlavor } from "@protomaps/basemaps";
 import workerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url";
+import {
+  PRIVATE_VOICE_KEY,
+  loadPrivateVoicePack,
+  savePrivateVoicePack,
+  removePrivateVoicePack,
+  validateVoicePack,
+} from "./privateVoice.js";
 
 maplibregl.setWorkerUrl(workerUrl);
 const protocol = new Protocol();
@@ -269,7 +276,7 @@ const panel = document.createElement("div");
 panel.setAttribute("role", "group");
 panel.setAttribute("aria-label", "Route settings");
 panel.style.cssText =
-  "position:absolute;bottom:30px;left:10px;max-width:calc(100vw - 20px);box-sizing:border-box;padding:10px 14px;background:#000c;color:#fff;font:14px sans-serif;border-radius:6px;z-index:5";
+  "position:absolute;bottom:30px;left:10px;max-width:calc(100vw - 20px);max-height:calc(100vh - 60px);overflow:auto;box-sizing:border-box;padding:10px 14px;background:#000c;color:#fff;font:14px sans-serif;border-radius:6px;z-index:5";
 for (const def of SETTING_DEFS) {
   const label = document.createElement("label");
   label.style.cssText = "display:block;margin:4px 0;cursor:pointer";
@@ -303,13 +310,33 @@ testVoiceButton.style.cssText =
   "margin-top:7px;padding:7px 10px;border:1px solid #667085;border-radius:6px;background:#334155;color:#fff;font:14px sans-serif";
 testVoiceButton.addEventListener("click", () => {
   populateVoices();
-  speak("In one mile, turn right onto Main Street.", true);
+  if (usingPrivateVoice()) playPrivateCue("right", true);
+  else speak("In one mile, turn right onto Main Street.", true);
 });
 panel.appendChild(testVoiceButton);
+
+const importVoiceInput = document.createElement("input");
+importVoiceInput.type = "file";
+importVoiceInput.accept = ".json,application/json";
+importVoiceInput.style.display = "none";
+const importVoiceButton = document.createElement("button");
+importVoiceButton.type = "button";
+importVoiceButton.textContent = "Import private voice";
+importVoiceButton.style.cssText = testVoiceButton.style.cssText + ";margin-left:6px";
+importVoiceButton.addEventListener("click", () => importVoiceInput.click());
+const removeVoiceButton = document.createElement("button");
+removeVoiceButton.type = "button";
+removeVoiceButton.textContent = "Remove voice";
+removeVoiceButton.style.cssText = testVoiceButton.style.cssText + ";margin-left:6px;display:none";
+const privateVoiceStatus = document.createElement("div");
+privateVoiceStatus.setAttribute("role", "status");
+privateVoiceStatus.style.cssText = "margin-top:5px;font-size:11px;opacity:.85";
+panel.append(importVoiceInput, importVoiceButton, removeVoiceButton, privateVoiceStatus);
 
 const voiceKey = (voice) => `${voice.voiceURI}|${voice.name}|${voice.lang}`;
 let selectedVoiceKey = localStorage.getItem("ken-map-voice") || "";
 let availableVoices = [];
+let privateVoicePack = null;
 
 function populateVoices() {
   availableVoices = window.speechSynthesis?.getVoices().filter((voice) =>
@@ -320,23 +347,74 @@ function populateVoices() {
   defaultOption.value = "";
   defaultOption.textContent = "Phone default";
   voiceSelect.appendChild(defaultOption);
+  if (privateVoicePack) {
+    const privateOption = document.createElement("option");
+    privateOption.value = PRIVATE_VOICE_KEY;
+    privateOption.textContent = privateVoicePack.name;
+    voiceSelect.appendChild(privateOption);
+  }
   for (const voice of availableVoices) {
     const option = document.createElement("option");
     option.value = voiceKey(voice);
     option.textContent = `${voice.name} (${voice.lang})`;
     voiceSelect.appendChild(option);
   }
-  voiceSelect.value = availableVoices.some((voice) => voiceKey(voice) === selectedVoiceKey)
-    ? selectedVoiceKey : "";
+  const privateSelected = selectedVoiceKey === PRIVATE_VOICE_KEY && privateVoicePack;
+  const systemSelected = availableVoices.some((voice) => voiceKey(voice) === selectedVoiceKey);
+  voiceSelect.value = privateSelected || systemSelected ? selectedVoiceKey : "";
 }
 
 voiceSelect.addEventListener("focus", populateVoices);
 voiceSelect.addEventListener("change", () => {
+  stopVoice();
   selectedVoiceKey = voiceSelect.value;
   localStorage.setItem("ken-map-voice", selectedVoiceKey);
 });
 window.speechSynthesis?.addEventListener?.("voiceschanged", populateVoices);
 populateVoices();
+
+loadPrivateVoicePack().then((stored) => {
+  if (!stored) return;
+  privateVoicePack = validateVoicePack(stored);
+  removeVoiceButton.style.display = "inline-block";
+  populateVoices();
+}).catch(() => { privateVoiceStatus.textContent = "Private voice could not be loaded on this device."; });
+
+importVoiceInput.addEventListener("change", async () => {
+  const file = importVoiceInput.files?.[0];
+  if (!file) return;
+  try {
+    if (file.size > 8_000_000) throw new Error("Voice pack is too large.");
+    const pack = validateVoicePack(JSON.parse(await file.text()));
+    await savePrivateVoicePack(pack);
+    stopVoice();
+    privateVoicePack = pack;
+    selectedVoiceKey = PRIVATE_VOICE_KEY;
+    localStorage.setItem("ken-map-voice", selectedVoiceKey);
+    removeVoiceButton.style.display = "inline-block";
+    populateVoices();
+    privateVoiceStatus.textContent = "Private voice saved on this device. Street names stay on screen.";
+  } catch (error) {
+    privateVoiceStatus.textContent = error.message || "Could not import voice pack.";
+  } finally {
+    importVoiceInput.value = "";
+  }
+});
+
+removeVoiceButton.addEventListener("click", async () => {
+  try {
+    await removePrivateVoicePack();
+    stopVoice();
+    privateVoicePack = null;
+    if (selectedVoiceKey === PRIVATE_VOICE_KEY) selectedVoiceKey = "";
+    localStorage.setItem("ken-map-voice", selectedVoiceKey);
+    removeVoiceButton.style.display = "none";
+    populateVoices();
+    privateVoiceStatus.textContent = "Private voice removed from this device.";
+  } catch {
+    privateVoiceStatus.textContent = "Could not remove private voice.";
+  }
+});
 
 if (PHONE_STATIC) {
   const note = document.createElement("div");
@@ -375,7 +453,7 @@ voiceButton.style.cssText = "padding:7px 10px;border:0;border-radius:6px;backgro
 voiceButton.addEventListener("click", () => {
   voiceEnabled = !voiceEnabled;
   voiceButton.textContent = voiceEnabled ? "Mute voice" : "Unmute voice";
-  if (!voiceEnabled) window.speechSynthesis?.cancel();
+  if (!voiceEnabled) stopVoice();
 });
 const stopButton = document.createElement("button");
 stopButton.type = "button";
@@ -396,9 +474,35 @@ navCredit.appendChild(fixMapLink);
 navPanel.append(navInstruction, navDetails, navButtons, navCredit);
 document.body.appendChild(navPanel);
 
-function speak(text, preview = false) {
-  if ((!preview && (!navActive || !voiceEnabled)) || !window.speechSynthesis) return;
-  window.speechSynthesis.cancel();
+let privateAudio = null;
+
+function usingPrivateVoice() {
+  return selectedVoiceKey === PRIVATE_VOICE_KEY && Boolean(privateVoicePack);
+}
+
+function stopVoice() {
+  window.speechSynthesis?.cancel();
+  privateAudio?.pause();
+}
+
+function playPrivateCue(cue, preview = false) {
+  if ((!preview && (!navActive || !voiceEnabled)) || !privateVoicePack?.cues[cue]) return;
+  stopVoice();
+  privateAudio ??= new Audio();
+  privateAudio.src = privateVoicePack.cues[cue];
+  privateAudio.play().catch(() => {
+    privateVoiceStatus.textContent = "Audio was blocked. Tap Test voice to enable it.";
+  });
+}
+
+function speak(text, preview = false, cue = null) {
+  if ((!preview && (!navActive || !voiceEnabled))) return;
+  if (usingPrivateVoice()) {
+    if (cue) playPrivateCue(cue, preview);
+    return;
+  }
+  if (!window.speechSynthesis) return;
+  stopVoice();
   const utterance = new SpeechSynthesisUtterance(text);
   const selectedVoice = availableVoices.find((voice) => voiceKey(voice) === selectedVoiceKey);
   if (selectedVoice) utterance.voice = selectedVoice;
@@ -406,6 +510,15 @@ function speak(text, preview = false) {
   utterance.rate = 1;
   window.speechSynthesis.speak(utterance);
 }
+
+// Valhalla maneuver.type values from its route API.
+const privateManeuverCues = {
+  7: "continue", 8: "continue", 9: "slight_right", 10: "right", 11: "right",
+  12: "uturn", 13: "uturn", 14: "left", 15: "left", 16: "slight_left",
+  17: "continue", 18: "exit_right", 19: "exit_left", 20: "exit_right",
+  21: "exit_left", 22: "continue", 23: "stay_right", 24: "stay_left",
+  25: "merge", 26: "roundabout", 27: "roundabout", 28: "ferry", 29: "ferry",
+};
 
 function setRouteData(coordinates, maneuvers, duration) {
   routeShape = coordinates;
@@ -564,6 +677,7 @@ function updateNavigation(accuracy = 0) {
   if (progress.offRoute > offRouteLimit && Date.now() - lastRerouteAt > 30000 && !routeRequest) {
     lastRerouteAt = Date.now();
     navInstruction.textContent = "Recalculating route…";
+    speak("Recalculating route", false, "rerouting");
     routeTo(lastDest);
     return;
   }
@@ -579,12 +693,23 @@ function updateNavigation(accuracy = 0) {
 
   if (!maneuver || remaining < 30) {
     navInstruction.textContent = "Arriving at destination";
-    if (spokenManeuver !== -2) { speak("Arriving at destination"); spokenManeuver = -2; }
+    if (spokenManeuver !== -2) { speak("Arriving at destination", false, "arrive"); spokenManeuver = -2; }
     return;
   }
   const distanceToTurn = Math.max(0, (routeMeasures[maneuver.begin_shape_index] ?? progress.along) - progress.along);
   navInstruction.textContent = `${formatDistance(distanceToTurn)} · ${maneuver.instruction}`;
-  if (maneuverIndex !== spokenManeuver) {
+  if (usingPrivateVoice()) {
+    if (maneuverIndex !== spokenManeuver) {
+      spokenManeuver = maneuverIndex;
+      spokenApproach = -1;
+    }
+    const cue = privateManeuverCues[maneuver.type];
+    const earlyCue = cue === "exit_left" || cue === "exit_right" || cue === "merge";
+    if (cue && distanceToTurn < (earlyCue ? 600 : 300) && maneuverIndex !== spokenApproach) {
+      playPrivateCue(cue);
+      spokenApproach = maneuverIndex;
+    }
+  } else if (maneuverIndex !== spokenManeuver) {
     speak(`In ${formatDistance(distanceToTurn)}, ${maneuver.instruction}`);
     spokenManeuver = maneuverIndex;
   } else if (distanceToTurn < 160 && maneuverIndex !== spokenApproach) {
@@ -602,6 +727,7 @@ function startNavigation() {
   spokenApproach = -1;
   panel.style.display = "none";
   placeCard.style.display = "none";
+  if (usingPrivateVoice()) playPrivateCue("start");
   if (!geolocateFollowing) geolocate.trigger();
   if (!routeShape.length && !routeRequest && lastDest) routeTo(lastDest);
   updateNavigation();
@@ -1016,7 +1142,7 @@ cancelButton.addEventListener("click", () => {
   navActive = false;
   navPanel.style.display = "none";
   panel.style.display = "block";
-  window.speechSynthesis?.cancel();
+  stopVoice();
   routeSequence += 1;
   routeRequest?.abort();
   routeRequest = null;
@@ -1368,7 +1494,7 @@ function selectDestination(destination, name, flyTo = false) {
   navActive = false;
   navPanel.style.display = "none";
   panel.style.display = "block";
-  window.speechSynthesis?.cancel();
+  stopVoice();
   routeShape = [];
   routeMeasures = [];
   routeManeuvers = [];
