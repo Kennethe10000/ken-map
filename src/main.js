@@ -289,10 +289,11 @@ const settings = Object.fromEntries(
 let lastDest = null;
 
 const panel = document.createElement("div");
+panel.id = "route-settings-list";
 panel.setAttribute("role", "group");
 panel.setAttribute("aria-label", "Route settings");
 panel.style.cssText =
-  "position:absolute;bottom:30px;left:10px;max-width:calc(100vw - 20px);max-height:calc(100vh - 60px);overflow:auto;box-sizing:border-box;padding:10px 14px;background:#000c;color:#fff;font:14px sans-serif;border-radius:6px;z-index:5";
+  "display:none;padding:10px 14px;border-top:1px solid #fff3;max-height:40vh;overflow-y:auto;font:14px sans-serif";
 for (const def of SETTING_DEFS) {
   const label = document.createElement("label");
   label.style.cssText = "display:block;margin:4px 0;cursor:pointer";
@@ -311,17 +312,23 @@ const readerCoverageNote = document.createElement("div");
 readerCoverageNote.style.cssText = "max-width:210px;margin-top:4px;font-size:11px;opacity:.8";
 readerCoverageNote.textContent = "Plate-reader avoidance uses volunteer-mapped locations. Unmapped cameras may remain.";
 panel.appendChild(readerCoverageNote);
-document.body.appendChild(panel);
+
+const voicePanel = document.createElement("div");
+voicePanel.id = "navigation-voice-list";
+voicePanel.setAttribute("role", "group");
+voicePanel.setAttribute("aria-label", "Navigation voice");
+voicePanel.style.cssText =
+  "display:none;padding:10px 14px;border-top:1px solid #fff3;max-height:40vh;overflow-y:auto;font:14px sans-serif";
 
 const voiceSetting = document.createElement("label");
-voiceSetting.style.cssText = "display:block;margin-top:10px";
+voiceSetting.style.cssText = "display:block";
 voiceSetting.textContent = "Navigation voice";
 const voiceSelect = document.createElement("select");
 voiceSelect.setAttribute("aria-label", "Navigation voice");
 voiceSelect.style.cssText =
   "display:block;width:190px;max-width:100%;margin-top:5px;padding:7px;border:1px solid #667085;border-radius:6px;background:#1f2937;color:#fff;font:14px sans-serif";
 voiceSetting.appendChild(voiceSelect);
-panel.appendChild(voiceSetting);
+voicePanel.appendChild(voiceSetting);
 
 const testVoiceButton = document.createElement("button");
 testVoiceButton.type = "button";
@@ -333,7 +340,7 @@ testVoiceButton.addEventListener("click", () => {
   if (usingPrivateVoice()) playPrivateCue("right", true);
   else speak("In one mile, turn right onto Main Street.", true);
 });
-panel.appendChild(testVoiceButton);
+voicePanel.appendChild(testVoiceButton);
 
 const importVoiceInput = document.createElement("input");
 importVoiceInput.type = "file";
@@ -351,7 +358,7 @@ removeVoiceButton.style.cssText = testVoiceButton.style.cssText + ";margin-left:
 const privateVoiceStatus = document.createElement("div");
 privateVoiceStatus.setAttribute("role", "status");
 privateVoiceStatus.style.cssText = "margin-top:5px;font-size:11px;opacity:.85";
-panel.append(importVoiceInput, importVoiceButton, removeVoiceButton, privateVoiceStatus);
+voicePanel.append(importVoiceInput, importVoiceButton, removeVoiceButton, privateVoiceStatus);
 
 const voiceKey = (voice) => `${voice.voiceURI}|${voice.name}|${voice.lang}`;
 let selectedVoiceKey = localStorage.getItem("ken-map-voice") || "";
@@ -881,7 +888,7 @@ function startNavigation() {
   lastRerouteAt = Date.now();
   spokenManeuver = -1;
   spokenApproach = -1;
-  panel.style.display = "none";
+  setMenuOpen(false);
   placeCard.style.display = "none";
   if (usingPrivateVoice()) playPrivateCue("start");
   if (!geolocateFollowing) geolocate.trigger();
@@ -1316,7 +1323,6 @@ cancelButton.addEventListener("click", () => {
   hideDrivingCar();
   map.easeTo({ pitch: 0, bearing: 0, duration: 650 });
   navPanel.style.display = "none";
-  panel.style.display = "block";
   stopVoice();
   routeSequence += 1;
   routeRequest?.abort();
@@ -1425,6 +1431,8 @@ searchForm.addEventListener("submit", async (event) => {
 // --- Favorites menu and selected place card ---
 const FAVORITES_KEY = "favorites";
 const HEART_SVG = '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>';
+const GEAR_SVG = '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M19.14 12.94c.04-.31.06-.62.06-.94s-.02-.63-.07-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.61-.22l-2.39.96a7.5 7.5 0 0 0-1.63-.94l-.36-2.54a.5.5 0 0 0-.5-.42h-3.84a.5.5 0 0 0-.5.42l-.36 2.54c-.59.23-1.14.54-1.63.94L5.15 5.3a.5.5 0 0 0-.61.22L2.62 8.84a.5.5 0 0 0 .12.64l2.03 1.58a6.7 6.7 0 0 0 0 1.88l-2.03 1.58a.5.5 0 0 0-.12.64l1.92 3.32c.13.22.39.31.61.22l2.39-.96c.49.4 1.04.71 1.63.94l.36 2.54c.04.24.25.42.5.42h3.84c.25 0 .46-.18.5-.42l.36-2.54c.59-.23 1.14-.54 1.63-.94l2.39.96a.5.5 0 0 0 .61-.22l1.92-3.32a.5.5 0 0 0-.12-.64zM12 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z"/></svg>';
+const SPEAKER_SVG = '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9H3zm11.5 3a4.5 4.5 0 0 0-2.5-4.03v8.05A4.5 4.5 0 0 0 14.5 12zm-2.5-9v2.06a7 7 0 0 1 0 13.88V21a9 9 0 0 0 0-18z"/></svg>';
 
 function loadFavorites() {
   try {
@@ -1458,14 +1466,14 @@ menuButton.type = "button";
 menuButton.textContent = "☰";
 menuButton.setAttribute("aria-label", "Menu");
 menuButton.setAttribute("aria-expanded", "false");
-menuButton.setAttribute("aria-controls", "favorites-menu");
+menuButton.setAttribute("aria-controls", "main-menu");
 menuButton.style.cssText =
-  "position:absolute;top:60px;left:10px;width:38px;height:38px;border:0;border-radius:6px;background:#000c;color:#fff;font-size:20px;cursor:pointer;z-index:5";
+  "position:absolute;top:60px;left:10px;width:38px;height:38px;border:0;border-radius:6px;background:#000c;color:#fff;font-size:20px;cursor:pointer;z-index:8";
 
 const menu = document.createElement("div");
-menu.id = "favorites-menu";
+menu.id = "main-menu";
 menu.style.cssText =
-  "position:absolute;top:104px;left:10px;display:none;width:260px;max-width:calc(100vw - 20px);background:#000e;color:#fff;font:15px sans-serif;border-radius:6px;overflow:hidden;z-index:5";
+  "position:absolute;top:104px;left:10px;display:none;width:280px;max-width:calc(100vw - 20px);max-height:calc(100vh - 118px);overflow-y:auto;background:#000e;color:#fff;font:15px sans-serif;border-radius:6px;z-index:8";
 
 const favoritesButton = document.createElement("button");
 favoritesButton.type = "button";
@@ -1479,7 +1487,21 @@ const favoritesList = document.createElement("div");
 favoritesList.id = "favorites-list";
 favoritesList.style.cssText =
   "display:none;border-top:1px solid #fff3;max-height:40vh;overflow-y:auto";
-menu.append(favoritesButton, favoritesList);
+const settingsMenuButton = document.createElement("button");
+settingsMenuButton.type = "button";
+settingsMenuButton.setAttribute("aria-expanded", "false");
+settingsMenuButton.setAttribute("aria-controls", panel.id);
+settingsMenuButton.style.cssText = favoritesButton.style.cssText;
+settingsMenuButton.innerHTML = `${GEAR_SVG}<span>Route settings</span>`;
+
+const voiceMenuButton = document.createElement("button");
+voiceMenuButton.type = "button";
+voiceMenuButton.setAttribute("aria-expanded", "false");
+voiceMenuButton.setAttribute("aria-controls", voicePanel.id);
+voiceMenuButton.style.cssText = favoritesButton.style.cssText;
+voiceMenuButton.innerHTML = `${SPEAKER_SVG}<span>Navigation voice</span>`;
+
+menu.append(favoritesButton, favoritesList, settingsMenuButton, panel, voiceMenuButton, voicePanel);
 document.body.append(menuButton, menu);
 
 function setMenuOpen(open) {
@@ -1488,12 +1510,22 @@ function setMenuOpen(open) {
 }
 
 menuButton.addEventListener("click", () => setMenuOpen(menu.style.display === "none"));
-favoritesButton.addEventListener("click", () => {
-  const open = favoritesList.style.display === "none";
-  if (open) renderFavorites();
-  favoritesList.style.display = open ? "block" : "none";
-  favoritesButton.setAttribute("aria-expanded", String(open));
-});
+const menuSections = [
+  [favoritesButton, favoritesList, renderFavorites],
+  [settingsMenuButton, panel],
+  [voiceMenuButton, voicePanel, populateVoices],
+];
+for (const [button, content] of menuSections) {
+  button.addEventListener("click", () => {
+    const opening = content.style.display === "none";
+    for (const [otherButton, otherContent, onOpen] of menuSections) {
+      const show = opening && button === otherButton;
+      if (show) onOpen?.();
+      otherContent.style.display = show ? "block" : "none";
+      otherButton.setAttribute("aria-expanded", String(show));
+    }
+  });
+}
 
 function renderFavorites() {
   favoritesList.replaceChildren();
@@ -1672,7 +1704,6 @@ function selectDestination(destination, name, flyTo = false) {
   hideDrivingCar();
   map.easeTo({ pitch: 0, bearing: 0, duration: 650 });
   navPanel.style.display = "none";
-  panel.style.display = "block";
   stopVoice();
   routeShape = [];
   routeMeasures = [];
