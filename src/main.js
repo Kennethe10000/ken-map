@@ -269,7 +269,7 @@ const panel = document.createElement("div");
 panel.setAttribute("role", "group");
 panel.setAttribute("aria-label", "Route settings");
 panel.style.cssText =
-  "position:absolute;bottom:30px;left:10px;padding:10px 14px;background:#000c;color:#fff;font:14px sans-serif;border-radius:6px";
+  "position:absolute;bottom:30px;left:10px;max-width:calc(100vw - 20px);box-sizing:border-box;padding:10px 14px;background:#000c;color:#fff;font:14px sans-serif;border-radius:6px;z-index:5";
 for (const def of SETTING_DEFS) {
   const label = document.createElement("label");
   label.style.cssText = "display:block;margin:4px 0;cursor:pointer";
@@ -285,6 +285,59 @@ for (const def of SETTING_DEFS) {
   panel.appendChild(label);
 }
 document.body.appendChild(panel);
+
+const voiceSetting = document.createElement("label");
+voiceSetting.style.cssText = "display:block;margin-top:10px";
+voiceSetting.textContent = "Navigation voice";
+const voiceSelect = document.createElement("select");
+voiceSelect.setAttribute("aria-label", "Navigation voice");
+voiceSelect.style.cssText =
+  "display:block;width:190px;max-width:100%;margin-top:5px;padding:7px;border:1px solid #667085;border-radius:6px;background:#1f2937;color:#fff;font:14px sans-serif";
+voiceSetting.appendChild(voiceSelect);
+panel.appendChild(voiceSetting);
+
+const testVoiceButton = document.createElement("button");
+testVoiceButton.type = "button";
+testVoiceButton.textContent = "Test voice";
+testVoiceButton.style.cssText =
+  "margin-top:7px;padding:7px 10px;border:1px solid #667085;border-radius:6px;background:#334155;color:#fff;font:14px sans-serif";
+testVoiceButton.addEventListener("click", () => {
+  populateVoices();
+  speak("In one mile, turn right onto Main Street.", true);
+});
+panel.appendChild(testVoiceButton);
+
+const voiceKey = (voice) => `${voice.voiceURI}|${voice.name}|${voice.lang}`;
+let selectedVoiceKey = localStorage.getItem("ken-map-voice") || "";
+let availableVoices = [];
+
+function populateVoices() {
+  availableVoices = window.speechSynthesis?.getVoices().filter((voice) =>
+    voice.lang.toLowerCase().startsWith("en"),
+  ) ?? [];
+  voiceSelect.replaceChildren();
+  const defaultOption = document.createElement("option");
+  defaultOption.value = "";
+  defaultOption.textContent = "Phone default";
+  voiceSelect.appendChild(defaultOption);
+  for (const voice of availableVoices) {
+    const option = document.createElement("option");
+    option.value = voiceKey(voice);
+    option.textContent = `${voice.name} (${voice.lang})`;
+    voiceSelect.appendChild(option);
+  }
+  voiceSelect.value = availableVoices.some((voice) => voiceKey(voice) === selectedVoiceKey)
+    ? selectedVoiceKey : "";
+}
+
+voiceSelect.addEventListener("focus", populateVoices);
+voiceSelect.addEventListener("change", () => {
+  selectedVoiceKey = voiceSelect.value;
+  localStorage.setItem("ken-map-voice", selectedVoiceKey);
+});
+window.speechSynthesis?.addEventListener?.("voiceschanged", populateVoices);
+populateVoices();
+
 if (PHONE_STATIC) {
   const note = document.createElement("div");
   note.style.cssText = "margin-top:6px;font-size:11px;opacity:.8";
@@ -343,11 +396,13 @@ navCredit.appendChild(fixMapLink);
 navPanel.append(navInstruction, navDetails, navButtons, navCredit);
 document.body.appendChild(navPanel);
 
-function speak(text) {
-  if (!navActive || !voiceEnabled || !window.speechSynthesis) return;
+function speak(text, preview = false) {
+  if ((!preview && (!navActive || !voiceEnabled)) || !window.speechSynthesis) return;
   window.speechSynthesis.cancel();
   const utterance = new SpeechSynthesisUtterance(text);
-  utterance.lang = "en-US";
+  const selectedVoice = availableVoices.find((voice) => voiceKey(voice) === selectedVoiceKey);
+  if (selectedVoice) utterance.voice = selectedVoice;
+  utterance.lang = selectedVoice?.lang || "en-US";
   utterance.rate = 1;
   window.speechSynthesis.speak(utterance);
 }
