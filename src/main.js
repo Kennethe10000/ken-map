@@ -35,7 +35,7 @@ const map = new maplibregl.Map({
 map.addControl(new maplibregl.NavigationControl());
 
 const geolocate = new maplibregl.GeolocateControl({
-  positionOptions: { enableHighAccuracy: true },
+  positionOptions: { enableHighAccuracy: true, maximumAge: 15000, timeout: 30000 },
   trackUserLocation: true,
   showAccuracyCircle: true,
 });
@@ -44,9 +44,10 @@ map.addControl(geolocate);
 let geolocateFollowing = false;
 geolocate.on("trackuserlocationstart", () => { geolocateFollowing = true; });
 geolocate.on("trackuserlocationend", () => { geolocateFollowing = false; });
-map.on("load", () => geolocate.trigger());
 
 let userPos = null;
+let userPosAt = 0;
+let lastLocationError = null;
 let compassHeading = null;
 let compassUpdatedAt = 0;
 let gpsHeading = null;
@@ -128,25 +129,37 @@ map.addControl(compassControl, "top-right");
 
 geolocate.on("geolocate", (event) => {
   userPos = { lat: event.coords.latitude, lon: event.coords.longitude };
+  userPosAt = Date.now();
+  lastLocationError = null;
   gpsHeading = Number.isFinite(event.coords.heading) ? event.coords.heading : null;
   renderHeading();
 });
+geolocate.on("error", (event) => {
+  lastLocationError = event;
+  if (!userPos) showLocationFailure();
+});
 
-async function getUserPosition() {
-  if (userPos) return userPos;
-  if (!navigator.geolocation) return null;
+async function getUserPosition(force = false) {
+  if (!force && userPos && Date.now() - userPosAt < 30000) return userPos;
+  if (!navigator.geolocation) {
+    lastLocationError = { code: 0 };
+    return null;
+  }
 
   try {
     const position = await new Promise((resolve, reject) => {
       navigator.geolocation.getCurrentPosition(resolve, reject, {
         enableHighAccuracy: true,
-        maximumAge: 10000,
-        timeout: 10000,
+        maximumAge: 15000,
+        timeout: 30000,
       });
     });
     userPos = { lat: position.coords.latitude, lon: position.coords.longitude };
+    userPosAt = Date.now();
+    lastLocationError = null;
     return userPos;
-  } catch {
+  } catch (error) {
+    lastLocationError = error;
     return null;
   }
 }
@@ -182,8 +195,52 @@ function decodePolyline(shape) {
 const info = document.createElement("div");
 info.setAttribute("role", "status");
 info.style.cssText =
-  "position:absolute;top:60px;left:56px;padding:8px 12px;background:#000c;color:#fff;font:14px sans-serif;border-radius:6px;display:none;pointer-events:none";
+  "position:absolute;top:60px;left:56px;max-width:calc(100vw - 80px);padding:8px 12px;background:#000c;color:#fff;font:14px sans-serif;border-radius:6px;display:none;pointer-events:none;z-index:6";
 document.body.appendChild(info);
+
+const gpsRetryButton = document.createElement("button");
+gpsRetryButton.type = "button";
+gpsRetryButton.textContent = "Try GPS again";
+gpsRetryButton.style.cssText =
+  "position:absolute;top:150px;left:56px;z-index:6;padding:8px 12px;border:0;border-radius:6px;background:#2563eb;color:#fff;font:bold 14px sans-serif;display:none";
+document.body.appendChild(gpsRetryButton);
+
+function locationErrorMessage() {
+  switch (lastLocationError?.code) {
+    case 1: return "Location blocked. In Settings > Privacy & Security > Location Services, allow Ken Map or Safari Websites.";
+    case 2: return "Location unavailable. Check iPhone Location Services and try again.";
+    case 3: return "GPS timed out. Try again where your phone can get a clear signal.";
+    default: return "No GPS location yet. Check location access and try again.";
+  }
+}
+
+function showLocationFailure() {
+  const message = locationErrorMessage();
+  info.style.display = "block";
+  info.textContent = message;
+  gpsRetryButton.style.display = "block";
+  if (navActive) {
+    navInstruction.textContent = message;
+    navDetails.textContent = "Tap Try GPS again after checking location access";
+  }
+}
+
+map.on("load", async () => {
+  try {
+    const permission = await navigator.permissions?.query({ name: "geolocation" });
+    if (permission?.state === "granted") {
+      geolocate.trigger();
+      return;
+    }
+    if (permission?.state === "denied") {
+      lastLocationError = { code: 1 };
+      showLocationFailure();
+      return;
+    }
+  } catch { /* Safari may not expose the geolocation permission state. */ }
+  info.style.display = "block";
+  info.textContent = "Tap the location button at top right to enable GPS.";
+});
 
 map.on("load", () => {
   map.addSource("route", {
@@ -325,15 +382,16 @@ async function routeTo(destination) {
   lastDest = destination;
   const sequence = ++routeSequence;
   routeRequest?.abort();
+  gpsRetryButton.style.display = "none";
   info.style.display = "block";
   info.textContent = "Getting location…";
   const start = await getUserPosition();
   if (sequence !== routeSequence) return;
   if (!start) {
-    info.textContent = "No GPS fix yet";
-    if (navActive) navInstruction.textContent = "Waiting for GPS location…";
+    showLocationFailure();
     return;
   }
+  gpsRetryButton.style.display = "none";
 
   const controller = new AbortController();
   routeRequest = controller;
@@ -388,6 +446,34 @@ async function routeTo(destination) {
     if (routeRequest === controller) routeRequest = null;
   }
 }
+
+gpsRetryButton.addEventListener("click", async () => {
+  gpsRetryButton.disabled = true;
+  gpsRetryButton.textContent = "Locating…";
+  info.textContent = "Getting location…";
+  try {
+    if (!geolocateFollowing) geolocate.trigger();
+    const position = await getUserPosition(true);
+    if (position && lastDest) {
+      gpsRetryButton.style.display = "none";
+      routeTo(lastDest);
+    } else if (position) {
+      gpsRetryButton.style.display = "none";
+      info.style.display = "none";
+    } else if (!position) {
+      showLocationFailure();
+    }
+  } finally {
+    gpsRetryButton.disabled = false;
+    gpsRetryButton.textContent = "Try GPS again";
+  }
+});
+
+geolocate.on("geolocate", () => {
+  gpsRetryButton.style.display = "none";
+  if (!lastDest) info.style.display = "none";
+  if (lastDest && !routeShape.length && !routeRequest) routeTo(lastDest);
+});
 
 function routeProgress(position) {
   if (routeShape.length < 2) return null;
@@ -882,6 +968,7 @@ let searchSequence = 0;
 let destMarker = null;
 
 cancelButton.addEventListener("click", () => {
+  gpsRetryButton.style.display = "none";
   navActive = false;
   navPanel.style.display = "none";
   panel.style.display = "block";
@@ -1233,6 +1320,7 @@ function showPlaceCard(destination, name) {
 }
 
 function selectDestination(destination, name, flyTo = false) {
+  gpsRetryButton.style.display = "none";
   navActive = false;
   navPanel.style.display = "none";
   panel.style.display = "block";
