@@ -41,6 +41,9 @@ const geolocate = new maplibregl.GeolocateControl({
 });
 map.addControl(geolocate);
 
+let geolocateFollowing = false;
+geolocate.on("trackuserlocationstart", () => { geolocateFollowing = true; });
+geolocate.on("trackuserlocationend", () => { geolocateFollowing = false; });
 map.on("load", () => geolocate.trigger());
 
 let userPos = null;
@@ -222,7 +225,6 @@ panel.setAttribute("aria-label", "Route settings");
 panel.style.cssText =
   "position:absolute;bottom:30px;left:10px;padding:10px 14px;background:#000c;color:#fff;font:14px sans-serif;border-radius:6px";
 for (const def of SETTING_DEFS) {
-  if (PHONE_STATIC && def.key === "avoidFerries") continue;
   const label = document.createElement("label");
   label.style.cssText = "display:block;margin:4px 0;cursor:pointer";
   const box = document.createElement("input");
@@ -231,11 +233,7 @@ for (const def of SETTING_DEFS) {
   box.addEventListener("change", () => {
     settings[def.key] = box.checked;
     localStorage.setItem("settings", JSON.stringify(settings));
-    if (lastDest && !PHONE_STATIC) routeTo(lastDest);
-    if (PHONE_STATIC && selectedPlace) {
-      const link = placeCard.querySelector("[data-apple-nav]");
-      if (link) link.href = appleMapsDirectionsUrl(selectedPlace);
-    }
+    if (lastDest) routeTo(lastDest);
   });
   label.append(box, " " + def.label);
   panel.appendChild(label);
@@ -244,19 +242,87 @@ document.body.appendChild(panel);
 if (PHONE_STATIC) {
   const note = document.createElement("div");
   note.style.cssText = "margin-top:6px;font-size:11px;opacity:.8";
-  note.textContent = "Apple Maps will apply these if possible";
+  note.textContent = "Online routing needs cellular data";
   panel.appendChild(note);
 }
 
 let routeRequest = null;
 let routeSequence = 0;
+let lastPhoneRouteAt = 0;
+let routeShape = [];
+let routeMeasures = [];
+let routeManeuvers = [];
+let routeDuration = 0;
+let navActive = false;
+let lastRerouteAt = 0;
+let spokenManeuver = -1;
+let spokenApproach = -1;
+let voiceEnabled = true;
+
+const navPanel = document.createElement("div");
+navPanel.setAttribute("role", "status");
+navPanel.style.cssText =
+  "position:absolute;bottom:30px;left:50%;transform:translateX(-50%);width:340px;max-width:calc(100% - 20px);box-sizing:border-box;padding:12px 14px;background:#10243d;color:#fff;font:16px sans-serif;border-radius:10px;box-shadow:0 2px 12px #0009;display:none;z-index:6";
+const navInstruction = document.createElement("div");
+navInstruction.style.cssText = "font-weight:bold;font-size:18px";
+const navDetails = document.createElement("div");
+navDetails.style.cssText = "font-size:13px;margin-top:5px;opacity:.85";
+const navButtons = document.createElement("div");
+navButtons.style.cssText = "display:flex;gap:8px;margin-top:10px";
+const voiceButton = document.createElement("button");
+voiceButton.type = "button";
+voiceButton.textContent = "Mute voice";
+voiceButton.style.cssText = "padding:7px 10px;border:0;border-radius:6px;background:#334b68;color:#fff";
+voiceButton.addEventListener("click", () => {
+  voiceEnabled = !voiceEnabled;
+  voiceButton.textContent = voiceEnabled ? "Mute voice" : "Unmute voice";
+  if (!voiceEnabled) window.speechSynthesis?.cancel();
+});
+const stopButton = document.createElement("button");
+stopButton.type = "button";
+stopButton.textContent = "Stop navigation";
+stopButton.style.cssText = "padding:7px 10px;border:0;border-radius:6px;background:#e24b4b;color:#fff";
+stopButton.addEventListener("click", () => cancelButton.click());
+navButtons.append(voiceButton, stopButton);
+const navCredit = document.createElement("div");
+navCredit.style.cssText = "font-size:11px;margin-top:8px;opacity:.7";
+navCredit.append("Routing © OpenStreetMap contributors · ");
+const fixMapLink = document.createElement("a");
+fixMapLink.href = "https://www.openstreetmap.org/fixthemap";
+fixMapLink.target = "_blank";
+fixMapLink.rel = "noopener noreferrer";
+fixMapLink.style.color = "inherit";
+fixMapLink.textContent = "Fix the map";
+navCredit.appendChild(fixMapLink);
+navPanel.append(navInstruction, navDetails, navButtons, navCredit);
+document.body.appendChild(navPanel);
+
+function speak(text) {
+  if (!navActive || !voiceEnabled || !window.speechSynthesis) return;
+  window.speechSynthesis.cancel();
+  const utterance = new SpeechSynthesisUtterance(text);
+  utterance.lang = "en-US";
+  utterance.rate = 1;
+  window.speechSynthesis.speak(utterance);
+}
+
+function setRouteData(coordinates, maneuvers, duration) {
+  routeShape = coordinates;
+  routeManeuvers = maneuvers;
+  routeDuration = duration;
+  routeMeasures = [0];
+  for (let i = 1; i < coordinates.length; i += 1) {
+    routeMeasures.push(routeMeasures[i - 1] + distanceM(
+      { lon: coordinates[i - 1][0], lat: coordinates[i - 1][1] },
+      { lon: coordinates[i][0], lat: coordinates[i][1] },
+    ));
+  }
+  spokenManeuver = -1;
+  spokenApproach = -1;
+}
 
 async function routeTo(destination) {
   lastDest = destination;
-  if (PHONE_STATIC) {
-    info.style.display = "none";
-    return;
-  }
   const sequence = ++routeSequence;
   routeRequest?.abort();
   info.style.display = "block";
@@ -265,6 +331,7 @@ async function routeTo(destination) {
   if (sequence !== routeSequence) return;
   if (!start) {
     info.textContent = "No GPS fix yet";
+    if (navActive) navInstruction.textContent = "Waiting for GPS location…";
     return;
   }
 
@@ -284,9 +351,17 @@ async function routeTo(destination) {
   };
 
   try {
-    const response = await fetch("/valhalla/route", {
+    if (PHONE_STATIC) {
+      const wait = lastPhoneRouteAt + 1100 - Date.now();
+      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+      if (sequence !== routeSequence) return;
+      lastPhoneRouteAt = Date.now();
+    }
+    const response = await fetch(PHONE_STATIC ? "https://valhalla1.openstreetmap.de/route" : "/valhalla/route", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: PHONE_STATIC
+        ? { "Content-Type": "application/json", "X-Client-Id": "kennethe10000.github.io/ken-map" }
+        : { "Content-Type": "application/json" },
       body: JSON.stringify(body),
       signal: controller.signal,
     });
@@ -295,18 +370,111 @@ async function routeTo(destination) {
     const { trip } = await response.json();
     if (sequence !== routeSequence) return;
     const coordinates = decodePolyline(trip.legs[0].shape);
+    setRouteData(coordinates, trip.legs[0].maneuvers ?? [], trip.summary.time);
     map.getSource("route").setData({
       type: "Feature",
       geometry: { type: "LineString", coordinates },
     });
     info.textContent = `${trip.summary.length.toFixed(1)} mi · ${Math.round(trip.summary.time / 60)} min`;
+    if (navActive) updateNavigation();
   } catch (error) {
     if (sequence === routeSequence && error.name !== "AbortError") {
-      info.textContent = "Route failed. Check Valhalla.";
+      info.textContent = PHONE_STATIC
+        ? "Route unavailable. Check cellular data and try again."
+        : "Route failed. Check Valhalla.";
+      if (navActive) navInstruction.textContent = info.textContent;
     }
   } finally {
     if (routeRequest === controller) routeRequest = null;
   }
+}
+
+function routeProgress(position) {
+  if (routeShape.length < 2) return null;
+  const metersPerLon = 111320 * Math.cos((position.lat * Math.PI) / 180);
+  let closest = { offRoute: Infinity, along: 0, shapeIndex: 0 };
+  for (let i = 0; i < routeShape.length - 1; i += 1) {
+    const ax = (routeShape[i][0] - position.lon) * metersPerLon;
+    const ay = (routeShape[i][1] - position.lat) * 111320;
+    const bx = (routeShape[i + 1][0] - position.lon) * metersPerLon;
+    const by = (routeShape[i + 1][1] - position.lat) * 111320;
+    const dx = bx - ax;
+    const dy = by - ay;
+    const fraction = Math.max(0, Math.min(1, -(ax * dx + ay * dy) / (dx * dx + dy * dy || 1)));
+    const offRoute = Math.hypot(ax + fraction * dx, ay + fraction * dy);
+    if (offRoute < closest.offRoute) {
+      closest = {
+        offRoute,
+        along: routeMeasures[i] + fraction * (routeMeasures[i + 1] - routeMeasures[i]),
+        shapeIndex: i + fraction,
+      };
+    }
+  }
+  return closest;
+}
+
+function formatDistance(meters) {
+  return meters < 160 ? `${Math.round(meters / 10) * 10} m` : `${(meters / 1609.34).toFixed(1)} mi`;
+}
+
+function updateNavigation(accuracy = 0) {
+  if (!navActive) return;
+  navPanel.style.display = "block";
+  if (!userPos || routeShape.length < 2) {
+    navInstruction.textContent = routeRequest ? "Finding route…" : "Waiting for a route…";
+    navDetails.textContent = "Keep location access on";
+    if (userPos && !routeRequest && lastDest && Date.now() - lastRerouteAt > 30000) {
+      lastRerouteAt = Date.now();
+      routeTo(lastDest);
+    }
+    return;
+  }
+  const progress = routeProgress(userPos);
+  const offRouteLimit = Math.max(80, accuracy * 2);
+  if (progress.offRoute > offRouteLimit && Date.now() - lastRerouteAt > 30000 && !routeRequest) {
+    lastRerouteAt = Date.now();
+    navInstruction.textContent = "Recalculating route…";
+    routeTo(lastDest);
+    return;
+  }
+
+  const nextIndex = routeManeuvers.findIndex((maneuver, index) =>
+    index > 0 && maneuver.begin_shape_index > progress.shapeIndex + 0.2,
+  );
+  const maneuverIndex = nextIndex < 0 ? routeManeuvers.length - 1 : nextIndex;
+  const maneuver = routeManeuvers[maneuverIndex];
+  const remaining = Math.max(0, (routeMeasures.at(-1) ?? 0) - progress.along);
+  const minutes = Math.max(1, Math.round((remaining / (routeMeasures.at(-1) || 1)) * routeDuration / 60));
+  navDetails.textContent = `${formatDistance(remaining)} remaining · about ${minutes} min`;
+
+  if (!maneuver || remaining < 30) {
+    navInstruction.textContent = "Arriving at destination";
+    if (spokenManeuver !== -2) { speak("Arriving at destination"); spokenManeuver = -2; }
+    return;
+  }
+  const distanceToTurn = Math.max(0, (routeMeasures[maneuver.begin_shape_index] ?? progress.along) - progress.along);
+  navInstruction.textContent = `${formatDistance(distanceToTurn)} · ${maneuver.instruction}`;
+  if (maneuverIndex !== spokenManeuver) {
+    speak(`In ${formatDistance(distanceToTurn)}, ${maneuver.instruction}`);
+    spokenManeuver = maneuverIndex;
+  } else if (distanceToTurn < 160 && maneuverIndex !== spokenApproach) {
+    speak(maneuver.instruction);
+    spokenApproach = maneuverIndex;
+  }
+}
+
+geolocate.on("geolocate", (event) => updateNavigation(event.coords.accuracy));
+
+function startNavigation() {
+  navActive = true;
+  lastRerouteAt = Date.now();
+  spokenManeuver = -1;
+  spokenApproach = -1;
+  panel.style.display = "none";
+  placeCard.style.display = "none";
+  if (!geolocateFollowing) geolocate.trigger();
+  if (!routeShape.length && !routeRequest && lastDest) routeTo(lastDest);
+  updateNavigation();
 }
 
 let infoPopup = null;
@@ -683,7 +851,6 @@ searchInput.type = "search";
 searchInput.setAttribute("aria-label", "Search address");
 searchInput.autocomplete = "off";
 searchInput.placeholder = "Search address…";
-if (PHONE_STATIC) searchInput.placeholder = "Search with Apple Maps…";
 searchInput.style.cssText =
   "flex:1;min-width:0;box-sizing:border-box;padding:10px 12px;font:16px sans-serif;border:none;border-radius:6px;background:#000c;color:#fff";
 
@@ -705,15 +872,27 @@ searchResults.style.cssText =
 searchForm.append(searchRow, searchResults);
 document.body.appendChild(searchForm);
 
-const searchCache = new Map();
+let savedSearches = {};
+if (PHONE_STATIC) {
+  try { savedSearches = JSON.parse(localStorage.getItem("ken-map-search-cache") || "{}"); }
+  catch { /* Ignore a damaged cache. */ }
+}
+const searchCache = new Map(Object.entries(savedSearches));
 let searchSequence = 0;
 let destMarker = null;
 
 cancelButton.addEventListener("click", () => {
+  navActive = false;
+  navPanel.style.display = "none";
+  panel.style.display = "block";
+  window.speechSynthesis?.cancel();
   routeSequence += 1;
   routeRequest?.abort();
   routeRequest = null;
   lastDest = null;
+  routeShape = [];
+  routeMeasures = [];
+  routeManeuvers = [];
   map.getSource("route")?.setData({ type: "FeatureCollection", features: [] });
   destMarker?.remove();
   destMarker = null;
@@ -727,13 +906,41 @@ cancelButton.addEventListener("click", () => {
   selectedPlace = null;
 });
 
+let lastSearchAt = Number(localStorage.getItem("ken-map-last-search-at")) || 0;
+let searchGate = Promise.resolve();
+
 async function geocode(query) {
   const key = query.toLowerCase();
   if (searchCache.has(key)) return searchCache.get(key);
-  const response = await fetch(`/geocode/search?q=${encodeURIComponent(query)}`);
+  if (PHONE_STATIC) {
+    const turn = searchGate.then(async () => {
+      const wait = lastSearchAt + 1100 - Date.now();
+      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+      lastSearchAt = Date.now();
+      try { localStorage.setItem("ken-map-last-search-at", String(lastSearchAt)); }
+      catch { /* Keep searching if storage is unavailable. */ }
+    });
+    searchGate = turn.catch(() => {});
+    await turn;
+  }
+  const params = new URLSearchParams({
+    q: query, format: "jsonv2", limit: "5", countrycodes: "us",
+    viewbox: "-74.30,40.95,-73.65,40.48", bounded: "1",
+  });
+  const geocoderBase = localStorage.getItem("ken-map-geocoder-url") || "https://nominatim.openstreetmap.org";
+  const url = PHONE_STATIC ? `${geocoderBase}/search?${params}` : `/geocode/search?q=${encodeURIComponent(query)}`;
+  const response = await fetch(url, { referrerPolicy: "no-referrer-when-downgrade" });
   if (!response.ok) throw new Error(`Geocoder returned ${response.status}`);
   const items = await response.json();
   searchCache.set(key, items);
+  if (PHONE_STATIC) {
+    try {
+      const saved = JSON.parse(localStorage.getItem("ken-map-search-cache") || "{}");
+      saved[key] = items;
+      const recent = Object.fromEntries(Object.entries(saved).slice(-100));
+      localStorage.setItem("ken-map-search-cache", JSON.stringify(recent));
+    } catch { /* Search still works if storage is full. */ }
+  }
   return items;
 }
 
@@ -771,17 +978,15 @@ searchForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   const query = searchInput.value.trim().replace(/\s+/g, " ");
   if (!query) return;
-  if (PHONE_STATIC) {
-    window.location.href = `https://maps.apple.com/search?query=${encodeURIComponent(query)}`;
-    return;
-  }
   const sequence = ++searchSequence;
   showResults([], "Searching…");
   try {
     const items = await geocode(query);
     if (sequence === searchSequence) showResults(items, items.length ? "" : "No results");
   } catch {
-    if (sequence === searchSequence) showResults([], "Offline search unavailable. Start the geocoder server.");
+    if (sequence === searchSequence) showResults([], PHONE_STATIC
+      ? "Search unavailable. Check cellular data."
+      : "Offline search unavailable. Start the geocoder server.");
   }
 });
 
@@ -911,18 +1116,6 @@ document.body.appendChild(placeCard);
 let selectedPlace = null;
 let favoriteButton = null;
 
-function appleMapsDirectionsUrl(place) {
-  const params = new URLSearchParams({
-    destination: `${place.lat},${place.lon}`,
-    mode: "driving",
-  });
-  const avoid = [];
-  if (settings.avoidTolls) avoid.push("tolls");
-  if (settings.avoidHighways) avoid.push("highways");
-  if (avoid.length) params.set("avoid", avoid.join(","));
-  return `https://maps.apple.com/directions?${params}`;
-}
-
 function updateFavoriteButton() {
   if (!favoriteButton || !selectedPlace) return;
   favoriteButton.textContent = loadFavorites().some((favorite) => sameSpot(favorite, selectedPlace))
@@ -1027,19 +1220,27 @@ function showPlaceCard(destination, name) {
   });
   updateFavoriteButton();
   placeCard.appendChild(favoriteButton);
-  if (PHONE_STATIC) {
-    const navigateLink = document.createElement("a");
-    navigateLink.dataset.appleNav = "";
-    navigateLink.textContent = "Navigate with Apple Maps";
-    navigateLink.style.cssText =
+  {
+    const navigateButton = document.createElement("button");
+    navigateButton.type = "button";
+    navigateButton.textContent = "Start navigation";
+    navigateButton.style.cssText =
       "display:block;margin-top:8px;padding:10px 12px;border-radius:6px;background:#2563eb;color:#fff;text-align:center;text-decoration:none;font:bold 14px sans-serif";
-    navigateLink.href = appleMapsDirectionsUrl(selectedPlace);
-    placeCard.appendChild(navigateLink);
+    navigateButton.addEventListener("click", startNavigation);
+    placeCard.appendChild(navigateButton);
   }
   placeCard.style.display = "block";
 }
 
 function selectDestination(destination, name, flyTo = false) {
+  navActive = false;
+  navPanel.style.display = "none";
+  panel.style.display = "block";
+  window.speechSynthesis?.cancel();
+  routeShape = [];
+  routeMeasures = [];
+  routeManeuvers = [];
+  map.getSource("route")?.setData({ type: "FeatureCollection", features: [] });
   searchSequence += 1;
   searchResults.replaceChildren();
   searchResults.style.display = "none";
