@@ -10,6 +10,7 @@ import {
   removePrivateVoicePack,
   validateVoicePack,
 } from "./privateVoice.js";
+import { readersNearRoute } from "./routeAvoidance.js";
 
 maplibregl.setWorkerUrl(workerUrl);
 const protocol = new Protocol();
@@ -100,6 +101,10 @@ function onOrientation(event) {
   compassHeading = (heading + 360) % 360;
   compassUpdatedAt = Date.now();
   renderHeading();
+  if (!Number.isFinite(gpsHeading)) {
+    carHeading = compassHeading;
+    updateCarHeading();
+  }
 }
 
 const compassControl = {
@@ -256,6 +261,7 @@ const SETTING_DEFS = [
   { key: "avoidTolls", label: "Avoid tolls", on: true, costingOption: "use_tolls" },
   { key: "avoidHighways", label: "Avoid highways", on: false, costingOption: "use_highways" },
   { key: "avoidFerries", label: "Avoid ferries", on: true, costingOption: "use_ferry" },
+  { key: "avoidAlpr", label: "Avoid mapped plate readers (incl. Flock)", on: false },
 ];
 
 let savedSettings = {};
@@ -291,6 +297,10 @@ for (const def of SETTING_DEFS) {
   label.append(box, " " + def.label);
   panel.appendChild(label);
 }
+const readerCoverageNote = document.createElement("div");
+readerCoverageNote.style.cssText = "max-width:210px;margin-top:4px;font-size:11px;opacity:.8";
+readerCoverageNote.textContent = "Plate-reader avoidance uses volunteer-mapped locations. Unmapped cameras may remain.";
+panel.appendChild(readerCoverageNote);
 document.body.appendChild(panel);
 
 const voiceSetting = document.createElement("label");
@@ -435,6 +445,59 @@ let lastRerouteAt = 0;
 let spokenManeuver = -1;
 let spokenApproach = -1;
 let voiceEnabled = true;
+let carMarker = null;
+let carPosition = null;
+let carHeading = null;
+let carFrame = null;
+
+function updateCarHeading() {
+  if (!carMarker) return;
+  const car = carMarker.getElement().querySelector(".driving-car");
+  car.style.transform = `rotate(${(carHeading ?? 0) - map.getBearing()}deg)`;
+  car.style.opacity = carHeading == null ? "0.7" : "1";
+}
+
+function animateDrivingCar(jump = false) {
+  if (!navActive || !userPos) return;
+  if (!carMarker) {
+    const element = document.createElement("div");
+    element.className = "driving-car-marker";
+    element.innerHTML = '<div class="driving-car"><svg viewBox="0 0 32 40" aria-hidden="true"><path d="M16 2 6 9 4 33q0 5 5 5h14q5 0 5-5L26 9Z" fill="#1683f8" stroke="white" stroke-width="2.5"/><path d="M9 13h14l2 12H7Z" fill="#b9e3ff"/><path d="M10 29h12" stroke="#fff" stroke-width="2" stroke-linecap="round"/></svg></div>';
+    carMarker = new maplibregl.Marker({ element, anchor: "center", subpixelPositioning: true }).addTo(map);
+  }
+  const next = { ...userPos };
+  if (Number.isFinite(gpsHeading)) carHeading = gpsHeading;
+  else if (carPosition && distanceM(carPosition, next) > 8) carHeading = bearingDeg(carPosition, next);
+  else if (Date.now() - compassUpdatedAt < 5000) carHeading = compassHeading;
+  updateCarHeading();
+  cancelAnimationFrame(carFrame);
+  const from = carPosition ?? next;
+  const started = performance.now();
+  const duration = jump ? 0 : 1100;
+  const frame = (now) => {
+    const fraction = duration ? Math.min(1, (now - started) / duration) : 1;
+    const ease = fraction * (2 - fraction);
+    const current = {
+      lon: from.lon + (next.lon - from.lon) * ease,
+      lat: from.lat + (next.lat - from.lat) * ease,
+    };
+    carMarker.setLngLat([current.lon, current.lat]);
+    carPosition = current;
+    if (fraction < 1) carFrame = requestAnimationFrame(frame);
+  };
+  carFrame = requestAnimationFrame(frame);
+}
+
+function hideDrivingCar() {
+  cancelAnimationFrame(carFrame);
+  carMarker?.remove();
+  carMarker = null;
+  carPosition = null;
+  carHeading = null;
+}
+
+map.on("rotate", updateCarHeading);
+geolocate.on("geolocate", () => animateDrivingCar());
 
 const navPanel = document.createElement("div");
 navPanel.setAttribute("role", "status");
@@ -535,6 +598,25 @@ function setRouteData(coordinates, maneuvers, duration) {
   spokenApproach = -1;
 }
 
+async function fetchRoute(body, controller, sequence) {
+  if (PHONE_STATIC) {
+    const wait = lastPhoneRouteAt + 1100 - Date.now();
+    if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+    if (sequence !== routeSequence) return null;
+    lastPhoneRouteAt = Date.now();
+  }
+  const response = await fetch(PHONE_STATIC ? "https://valhalla1.openstreetmap.de/route" : "/valhalla/route", {
+    method: "POST",
+    headers: PHONE_STATIC
+      ? { "Content-Type": "application/json", "X-Client-Id": "kennethe10000.github.io/ken-map" }
+      : { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal: controller.signal,
+  });
+  if (!response.ok) throw new Error(`Routing returned ${response.status}`);
+  return (await response.json()).trip;
+}
+
 async function routeTo(destination) {
   lastDest = destination;
   const sequence = ++routeSequence;
@@ -559,38 +641,60 @@ async function routeTo(destination) {
     costing: "auto",
     costing_options: {
       auto: Object.fromEntries(
-        SETTING_DEFS.map(({ key, costingOption }) => [costingOption, settings[key] ? 0 : 0.5]),
+        SETTING_DEFS.filter(({ costingOption }) => costingOption)
+          .map(({ key, costingOption }) => [costingOption, settings[key] ? 0 : 0.5]),
       ),
     },
     units: "miles",
   };
 
   try {
-    if (PHONE_STATIC) {
-      const wait = lastPhoneRouteAt + 1100 - Date.now();
-      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
-      if (sequence !== routeSequence) return;
-      lastPhoneRouteAt = Date.now();
-    }
-    const response = await fetch(PHONE_STATIC ? "https://valhalla1.openstreetmap.de/route" : "/valhalla/route", {
-      method: "POST",
-      headers: PHONE_STATIC
-        ? { "Content-Type": "application/json", "X-Client-Id": "kennethe10000.github.io/ken-map" }
-        : { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    });
-    if (!response.ok) throw new Error(`Routing returned ${response.status}`);
-
-    const { trip } = await response.json();
+    let trip = await fetchRoute(body, controller, sequence);
     if (sequence !== routeSequence) return;
-    const coordinates = decodePolyline(trip.legs[0].shape);
+    let coordinates = decodePolyline(trip.legs[0].shape);
+    let avoidanceNote = "";
+    if (settings.avoidAlpr) {
+      try {
+        await loadAlprs();
+        if (sequence !== routeSequence) return;
+        const nearby = readersNearRoute(coordinates, alprs);
+        if (nearby.length) {
+          info.textContent = `Checking a route around ${nearby.length} mapped readers…`;
+          const exclusions = nearby
+            .filter(({ reader }) => distanceM(start, reader) > 120 &&
+              distanceM({ lat: destination.lat, lon: destination.lng }, reader) > 120)
+            .slice(0, 25)
+            .map(({ reader }) => ({ lat: reader.lat, lon: reader.lon }));
+          if (exclusions.length) {
+            try {
+              const alternate = await fetchRoute({ ...body, exclude_locations: exclusions }, controller, sequence);
+              if (sequence !== routeSequence) return;
+              const alternateCoordinates = decodePolyline(alternate.legs[0].shape);
+              if (readersNearRoute(alternateCoordinates, alprs).length < nearby.length) {
+                trip = alternate;
+                coordinates = alternateCoordinates;
+              }
+            } catch (error) {
+              if (error.name === "AbortError") throw error;
+              console.warn("Plate-reader avoidance route unavailable:", error);
+            }
+          }
+        }
+        const remaining = readersNearRoute(coordinates, alprs).length;
+        avoidanceNote = remaining
+          ? ` · ${remaining} mapped reader${remaining === 1 ? "" : "s"} still near route`
+          : " · no mapped readers within 80 m";
+      } catch (error) {
+        if (error.name === "AbortError") throw error;
+        avoidanceNote = " · reader data unavailable";
+      }
+    }
     setRouteData(coordinates, trip.legs[0].maneuvers ?? [], trip.summary.time);
     map.getSource("route").setData({
       type: "Feature",
       geometry: { type: "LineString", coordinates },
     });
-    info.textContent = `${trip.summary.length.toFixed(1)} mi · ${Math.round(trip.summary.time / 60)} min`;
+    info.textContent = `${trip.summary.length.toFixed(1)} mi · ${Math.round(trip.summary.time / 60)} min${avoidanceNote}`;
     if (navActive) updateNavigation();
   } catch (error) {
     if (sequence === routeSequence && error.name !== "AbortError") {
@@ -722,6 +826,7 @@ geolocate.on("geolocate", (event) => updateNavigation(event.coords.accuracy));
 
 function startNavigation() {
   navActive = true;
+  animateDrivingCar(true);
   lastRerouteAt = Date.now();
   spokenManeuver = -1;
   spokenApproach = -1;
@@ -977,25 +1082,40 @@ window.checkCameras = checkCameras;
 
 // --- Plate reader (ALPR) layer and alerts ---
 let alprs = [];
+let alprLoadPromise = null;
+
+function loadAlprs() {
+  alprLoadPromise ??= fetch(assetUrl("alpr.json"))
+    .then((response) => {
+      if (!response.ok) throw new Error(`ALPR data returned ${response.status}`);
+      return response.json();
+    })
+    .then((data) => {
+      if (!Array.isArray(data.elements)) throw new Error("Invalid ALPR data");
+      alprs = data.elements
+        .filter((element) =>
+          element.type === "node" &&
+          Number.isFinite(element.lat) &&
+          Number.isFinite(element.lon),
+        )
+        .map((element) => ({
+          id: element.id,
+          lat: element.lat,
+          lon: element.lon,
+          tags: element.tags ?? {},
+        }));
+      return alprs;
+    })
+    .catch((error) => {
+      alprLoadPromise = null;
+      throw error;
+    });
+  return alprLoadPromise;
+}
 
 map.on("load", async () => {
   try {
-    const response = await fetch(assetUrl("alpr.json"));
-    if (!response.ok) throw new Error(`ALPR data returned ${response.status}`);
-    const data = await response.json();
-    if (!Array.isArray(data.elements)) throw new Error("Invalid ALPR data");
-    alprs = data.elements
-      .filter((element) =>
-        element.type === "node" &&
-        Number.isFinite(element.lat) &&
-        Number.isFinite(element.lon),
-      )
-      .map((element) => ({
-        id: element.id,
-        lat: element.lat,
-        lon: element.lon,
-        tags: element.tags ?? {},
-      }));
+    await loadAlprs();
   } catch (error) {
     console.error("Could not load plate readers:", error);
     return;
@@ -1140,6 +1260,7 @@ let destMarker = null;
 cancelButton.addEventListener("click", () => {
   gpsRetryButton.style.display = "none";
   navActive = false;
+  hideDrivingCar();
   navPanel.style.display = "none";
   panel.style.display = "block";
   stopVoice();
