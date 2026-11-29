@@ -25,6 +25,7 @@ const map = new maplibregl.Map({
   container: "map",
   center: [-73.84, 40.78],
   zoom: 12,
+  dragPan: window.matchMedia("(pointer: coarse)").matches ? { maxSpeed: 0 } : true,
   style: {
     version: 8,
     glyphs: assetUrl("fonts/{fontstack}/{range}.pbf"),
@@ -81,6 +82,7 @@ function renderHeading() {
     headingMarker?.getElement().style.setProperty("display", "none");
     return;
   }
+  const position = [userPos.lon, userPos.lat];
   if (!headingMarker) {
     const element = document.createElement("div");
     element.className = "heading-marker";
@@ -89,10 +91,13 @@ function renderHeading() {
     const dot = document.createElement("div");
     dot.className = "heading-dot";
     element.append(headingCone, dot);
-    headingMarker = new maplibregl.Marker({ element, anchor: "center" }).addTo(map);
+    headingMarker = new maplibregl.Marker({ element, anchor: "center" })
+      .setLngLat(position)
+      .addTo(map);
+  } else {
+    headingMarker.setLngLat(position);
   }
   headingMarker.getElement().style.removeProperty("display");
-  headingMarker.setLngLat([userPos.lon, userPos.lat]);
   headingCone.style.transform = `rotate(${heading - map.getBearing()}deg)`;
 }
 
@@ -507,13 +512,15 @@ function updateCarHeading() {
 
 function animateDrivingCar(jump = false) {
   if (!navActive || !userPos) return;
+  const next = { ...userPos };
   if (!carMarker) {
     const element = document.createElement("div");
     element.className = "driving-car-marker";
     element.innerHTML = '<div class="driving-car"><svg viewBox="0 0 32 40" aria-hidden="true"><path d="M16 2 6 9 4 33q0 5 5 5h14q5 0 5-5L26 9Z" fill="#1683f8" stroke="white" stroke-width="2.5"/><path d="M9 13h14l2 12H7Z" fill="#b9e3ff"/><path d="M10 29h12" stroke="#fff" stroke-width="2" stroke-linecap="round"/></svg></div>';
-    carMarker = new maplibregl.Marker({ element, anchor: "center", subpixelPositioning: true }).addTo(map);
+    carMarker = new maplibregl.Marker({ element, anchor: "center", subpixelPositioning: true })
+      .setLngLat([next.lon, next.lat])
+      .addTo(map);
   }
-  const next = { ...userPos };
   if (Number.isFinite(gpsHeading)) carHeading = gpsHeading;
   else if (carPosition && distanceM(carPosition, next) > 8) carHeading = bearingDeg(carPosition, next);
   else if (Date.now() - compassUpdatedAt < 5000) carHeading = compassHeading;
@@ -828,10 +835,19 @@ function formatDistance(meters) {
 function updateNavigation(accuracy = 0) {
   if (!navActive) return;
   navPanel.style.display = "block";
-  if (!userPos || routeShape.length < 2) {
+  if (!userPos) {
+    if (lastLocationError) {
+      showLocationFailure();
+    } else {
+      navInstruction.textContent = "Getting location…";
+      navDetails.textContent = "Keep location access on";
+    }
+    return;
+  }
+  if (routeShape.length < 2) {
     navInstruction.textContent = routeRequest ? "Finding route…" : "Waiting for a route…";
     navDetails.textContent = "Keep location access on";
-    if (userPos && !routeRequest && lastDest && Date.now() - lastRerouteAt > 30000) {
+    if (!routeRequest && lastDest && Date.now() - lastRerouteAt > 30000) {
       lastRerouteAt = Date.now();
       routeTo(lastDest);
     }
@@ -897,14 +913,14 @@ function startNavigation() {
   navActive = true;
   navCameraFollowing = true;
   drivingCameraStarted = false;
+  setMenuOpen(false);
+  placeCard.style.display = "none";
   updateDestinationMarker();
   animateDrivingCar(true);
   followDrivingCamera();
   lastRerouteAt = Date.now();
   spokenManeuver = -1;
   spokenApproach = -1;
-  setMenuOpen(false);
-  placeCard.style.display = "none";
   if (usingPrivateVoice()) playPrivateCue("start");
   if (!geolocateFollowing) geolocate.trigger();
   if (!routeShape.length && !routeRequest && lastDest) routeTo(lastDest);
