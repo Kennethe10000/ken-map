@@ -9,6 +9,10 @@ import {
   savePrivateVoicePack,
   removePrivateVoicePack,
   validateVoicePack,
+  loadStreetVoiceStatus,
+  importStreetVoice,
+  removeStreetVoice,
+  getStreetVoiceClip,
 } from "./privateVoice.js";
 import { readersNearRoute } from "./routeAvoidance.js";
 
@@ -343,7 +347,9 @@ testVoiceButton.style.cssText =
   "margin-top:7px;padding:7px 10px;border:1px solid #667085;border-radius:6px;background:#334155;color:#fff;font:14px sans-serif";
 testVoiceButton.addEventListener("click", () => {
   populateVoices();
-  if (usingPrivateVoice()) playPrivateCue("right", true);
+  if (usingPrivateVoice() && streetVoiceReady) {
+    playPrivateManeuver({ type: 10, street_names: ["College Point Boulevard"] }, 800, false, true);
+  } else if (usingPrivateVoice()) playPrivateCue("right", true);
   else speak("In one mile, turn right onto Main Street.", true);
 });
 voicePanel.appendChild(testVoiceButton);
@@ -366,10 +372,29 @@ privateVoiceStatus.setAttribute("role", "status");
 privateVoiceStatus.style.cssText = "margin-top:5px;font-size:11px;opacity:.85";
 voicePanel.append(importVoiceInput, importVoiceButton, removeVoiceButton, privateVoiceStatus);
 
+const importStreetsInput = document.createElement("input");
+importStreetsInput.type = "file";
+importStreetsInput.accept = ".ndjson,application/x-ndjson";
+importStreetsInput.style.display = "none";
+const importStreetsButton = document.createElement("button");
+importStreetsButton.type = "button";
+importStreetsButton.textContent = "Import NYC street voice";
+importStreetsButton.style.cssText = testVoiceButton.style.cssText + ";margin-top:6px";
+importStreetsButton.addEventListener("click", () => importStreetsInput.click());
+const removeStreetsButton = document.createElement("button");
+removeStreetsButton.type = "button";
+removeStreetsButton.textContent = "Remove streets";
+removeStreetsButton.style.cssText = testVoiceButton.style.cssText + ";margin-left:6px;display:none";
+const streetVoiceStatus = document.createElement("div");
+streetVoiceStatus.setAttribute("role", "status");
+streetVoiceStatus.style.cssText = privateVoiceStatus.style.cssText;
+voicePanel.append(importStreetsInput, importStreetsButton, removeStreetsButton, streetVoiceStatus);
+
 const voiceKey = (voice) => `${voice.voiceURI}|${voice.name}|${voice.lang}`;
 let selectedVoiceKey = localStorage.getItem("ken-map-voice") || "";
 let availableVoices = [];
 let privateVoicePack = null;
+let streetVoiceReady = false;
 
 function populateVoices() {
   availableVoices = window.speechSynthesis?.getVoices().filter((voice) =>
@@ -413,6 +438,44 @@ loadPrivateVoicePack().then((stored) => {
   populateVoices();
 }).catch(() => { privateVoiceStatus.textContent = "Private voice could not be loaded on this device."; });
 
+loadStreetVoiceStatus().then((status) => {
+  if (!status) return;
+  streetVoiceReady = true;
+  removeStreetsButton.style.display = "inline-block";
+  streetVoiceStatus.textContent = `${status.streetCount} NYC street names ready on this device.`;
+}).catch(() => { streetVoiceStatus.textContent = "Street voice could not be loaded."; });
+
+importStreetsInput.addEventListener("change", async () => {
+  const file = importStreetsInput.files?.[0];
+  if (!file) return;
+  importStreetsButton.disabled = true;
+  streetVoiceReady = false;
+  try {
+    const header = await importStreetVoice(file, (done, total) => {
+      streetVoiceStatus.textContent = `Importing voice: ${done} of ${total} clips…`;
+    });
+    streetVoiceReady = true;
+    removeStreetsButton.style.display = "inline-block";
+    streetVoiceStatus.textContent = `${header.streetCount} NYC street names ready on this device.`;
+  } catch (error) {
+    streetVoiceStatus.textContent = error.message || "Could not import street voice.";
+  } finally {
+    importStreetsButton.disabled = false;
+    importStreetsInput.value = "";
+  }
+});
+
+removeStreetsButton.addEventListener("click", async () => {
+  try {
+    await removeStreetVoice();
+    streetVoiceReady = false;
+    removeStreetsButton.style.display = "none";
+    streetVoiceStatus.textContent = "NYC street voice removed.";
+  } catch {
+    streetVoiceStatus.textContent = "Could not remove street voice.";
+  }
+});
+
 importVoiceInput.addEventListener("change", async () => {
   const file = importVoiceInput.files?.[0];
   if (!file) return;
@@ -426,7 +489,7 @@ importVoiceInput.addEventListener("change", async () => {
     localStorage.setItem("ken-map-voice", selectedVoiceKey);
     removeVoiceButton.style.display = "inline-block";
     populateVoices();
-    privateVoiceStatus.textContent = "Private voice saved on this device. Street names stay on screen.";
+    privateVoiceStatus.textContent = "Private voice saved. Import NYC street voice for spoken street names.";
   } catch (error) {
     privateVoiceStatus.textContent = error.message || "Could not import voice pack.";
   } finally {
@@ -606,24 +669,71 @@ navPanel.append(navInstruction, navDetails, navButtons, navCredit);
 document.body.appendChild(navPanel);
 
 let privateAudio = null;
+let voiceGeneration = 0;
 
 function usingPrivateVoice() {
   return selectedVoiceKey === PRIVATE_VOICE_KEY && Boolean(privateVoicePack);
 }
 
 function stopVoice() {
+  voiceGeneration += 1;
   window.speechSynthesis?.cancel();
-  privateAudio?.pause();
+  if (privateAudio) {
+    privateAudio.onended = null;
+    privateAudio.pause();
+  }
 }
 
 function playPrivateCue(cue, preview = false) {
   if ((!preview && (!navActive || !voiceEnabled)) || !privateVoicePack?.cues[cue]) return;
   stopVoice();
   privateAudio ??= new Audio();
+  privateAudio.onended = null;
   privateAudio.src = privateVoicePack.cues[cue];
   privateAudio.play().catch(() => {
     privateVoiceStatus.textContent = "Audio was blocked. Tap Test voice to enable it.";
   });
+}
+
+async function playPrivateManeuver(maneuver, distanceMeters, approaching = false, preview = false) {
+  const cue = privateManeuverCues[maneuver.type];
+  const template = privateManeuverTemplates[maneuver.type];
+  const names = [...(maneuver.street_names ?? []), ...(maneuver.begin_street_names ?? [])];
+  if (!streetVoiceReady || !template || !names.length) {
+    if (cue) playPrivateCue(cue, preview);
+    return;
+  }
+  stopVoice();
+  const generation = voiceGeneration;
+  try {
+    const prefix = await getStreetVoiceClip("template", template);
+    let street = null;
+    for (const name of names) {
+      street = await getStreetVoiceClip("street", name);
+      if (street) break;
+    }
+    if (generation !== voiceGeneration || (!preview && (!navActive || !voiceEnabled))) return;
+    if (!prefix || !street) {
+      if (cue) playPrivateCue(cue, preview);
+      return;
+    }
+    const distance = approaching ? null : await getStreetVoiceClip("template", distanceTemplate(distanceMeters));
+    if (generation !== voiceGeneration || (!preview && (!navActive || !voiceEnabled))) return;
+    const clips = [distance, prefix, street].filter(Boolean);
+    privateAudio ??= new Audio();
+    let index = 0;
+    const playNext = () => {
+      if (generation !== voiceGeneration || index >= clips.length) return;
+      privateAudio.src = clips[index++];
+      privateAudio.play().catch(() => {
+        streetVoiceStatus.textContent = "Audio was blocked. Tap Test voice to enable it.";
+      });
+    };
+    privateAudio.onended = playNext;
+    playNext();
+  } catch {
+    if (generation === voiceGeneration && cue) playPrivateCue(cue, preview);
+  }
 }
 
 function speak(text, preview = false, cue = null) {
@@ -650,6 +760,24 @@ const privateManeuverCues = {
   21: "exit_left", 22: "continue", 23: "stay_right", 24: "stay_left",
   25: "merge", 26: "roundabout", 27: "roundabout", 28: "ferry", 29: "ferry",
 };
+
+const privateManeuverTemplates = {
+  7: "continue_on", 8: "continue_on", 9: "slight_right_onto",
+  10: "turn_right_onto", 11: "turn_right_onto", 12: "uturn_onto",
+  13: "uturn_onto", 14: "turn_left_onto", 15: "turn_left_onto",
+  16: "slight_left_onto", 17: "continue_on", 18: "exit_right_toward",
+  19: "exit_left_toward", 20: "exit_right_toward", 21: "exit_left_toward",
+  22: "continue_on", 23: "keep_right_toward", 24: "keep_left_toward",
+  25: "merge_onto",
+};
+
+function distanceTemplate(meters) {
+  if (meters >= 2400) return "distance_two_miles";
+  if (meters >= 1000) return "distance_one_mile";
+  if (meters >= 450) return "distance_half_mile";
+  if (meters >= 230) return "distance_quarter_mile";
+  return "distance_five_hundred_feet";
+}
 
 function setRouteData(coordinates, maneuvers, duration) {
   routeShape = coordinates;
@@ -880,14 +1008,19 @@ function updateNavigation(accuracy = 0) {
   const distanceToTurn = Math.max(0, (routeMeasures[maneuver.begin_shape_index] ?? progress.along) - progress.along);
   navInstruction.textContent = `${formatDistance(distanceToTurn)} · ${maneuver.instruction}`;
   if (usingPrivateVoice()) {
-    if (maneuverIndex !== spokenManeuver) {
+    if (maneuverIndex !== spokenManeuver && distanceToTurn < 3400) {
       spokenManeuver = maneuverIndex;
       spokenApproach = -1;
+      if (streetVoiceReady && distanceToTurn >= 150) {
+        playPrivateManeuver(maneuver, distanceToTurn);
+      }
     }
     const cue = privateManeuverCues[maneuver.type];
     const earlyCue = cue === "exit_left" || cue === "exit_right" || cue === "merge";
-    if (cue && distanceToTurn < (earlyCue ? 600 : 300) && maneuverIndex !== spokenApproach) {
-      playPrivateCue(cue);
+    const approachDistance = streetVoiceReady ? (earlyCue ? 180 : 120) : (earlyCue ? 600 : 300);
+    if (cue && distanceToTurn < approachDistance && maneuverIndex !== spokenApproach) {
+      if (streetVoiceReady) playPrivateManeuver(maneuver, distanceToTurn, true);
+      else playPrivateCue(cue);
       spokenApproach = maneuverIndex;
     }
   } else if (maneuverIndex !== spokenManeuver) {
