@@ -449,6 +449,7 @@ importStreetsInput.addEventListener("change", async () => {
   const file = importStreetsInput.files?.[0];
   if (!file) return;
   importStreetsButton.disabled = true;
+  removeStreetsButton.disabled = true;
   streetVoiceReady = false;
   try {
     const header = await importStreetVoice(file, (done, total) => {
@@ -458,9 +459,11 @@ importStreetsInput.addEventListener("change", async () => {
     removeStreetsButton.style.display = "inline-block";
     streetVoiceStatus.textContent = `${header.streetCount} NYC street names ready on this device.`;
   } catch (error) {
+    removeStreetsButton.style.display = "none";
     streetVoiceStatus.textContent = error.message || "Could not import street voice.";
   } finally {
     importStreetsButton.disabled = false;
+    removeStreetsButton.disabled = false;
     importStreetsInput.value = "";
   }
 });
