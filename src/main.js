@@ -374,7 +374,6 @@ voicePanel.append(importVoiceInput, importVoiceButton, removeVoiceButton, privat
 
 const importStreetsInput = document.createElement("input");
 importStreetsInput.type = "file";
-importStreetsInput.accept = ".ndjson,application/x-ndjson";
 importStreetsInput.style.display = "none";
 const importStreetsButton = document.createElement("button");
 importStreetsButton.type = "button";
