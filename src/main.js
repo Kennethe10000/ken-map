@@ -57,10 +57,7 @@ map.addControl(geolocate);
 let geolocateFollowing = false;
 geolocate.on("trackuserlocationstart", () => {
   geolocateFollowing = true;
-  if (navActive) {
-    navCameraFollowing = true;
-    followDrivingCamera(true);
-  }
+  if (navActive && (!navCameraFollowing || drivingCameraStarted)) resumeDrivingFollow();
 });
 geolocate.on("trackuserlocationend", () => { geolocateFollowing = false; });
 map.on("load", () => {
@@ -116,9 +113,9 @@ function onOrientation(event) {
   compassHeading = (heading + 360) % 360;
   compassUpdatedAt = Date.now();
   renderHeading();
-  if (!Number.isFinite(gpsHeading)) {
+  if (navActive && carHeading == null) {
     carHeading = compassHeading;
-    updateCarHeading();
+    updateDrivingView();
   }
 }
 
@@ -192,9 +189,7 @@ async function getUserPosition(force = false) {
     lastLocationError = null;
     gpsHeading = Number.isFinite(position.coords.heading) ? position.coords.heading : null;
     renderHeading();
-    animateDrivingCar();
-    updateDestinationMarker();
-    followDrivingCamera();
+    updateDrivingView();
     return userPos;
   } catch (error) {
     lastLocationError = error;
@@ -555,99 +550,114 @@ let routeMeasures = [];
 let routeManeuvers = [];
 let routeDuration = 0;
 let navActive = false;
-let lastRerouteAt = 0;
+const OFF_ROUTE_CONFIRMATION_MS = 1500;
+const ROUTE_RETRY_MS = 10000;
+let offRouteSince = null;
+let lastRouteRequestAt = -Infinity;
+let lastRerouteAt = -Infinity;
 let spokenManeuver = -1;
 let spokenApproach = -1;
 let voiceEnabled = true;
+let carOverlay = null;
 let carMarker = null;
-let carPosition = null;
+let headingPosition = null;
 let carHeading = null;
-let carFrame = null;
 let navCameraFollowing = false;
 let drivingCameraStarted = false;
 
-function followDrivingCamera(force = false) {
-  if (!navActive || !userPos || (!navCameraFollowing && !force)) return;
-  const target = {
+function followDrivingCamera() {
+  if (!navCameraFollowing) return;
+  const firstMove = !drivingCameraStarted;
+  drivingCameraStarted = true;
+  map.easeTo({
     center: [userPos.lon, userPos.lat],
     zoom: 16.5,
     pitch: 52,
-    bearing: Number.isFinite(carHeading) ? carHeading : map.getBearing(),
-    offset: [0, Math.min(85, map.getContainer().clientHeight * 0.12)],
-  };
-  if (!drivingCameraStarted || force) {
-    drivingCameraStarted = true;
-    map.flyTo({ ...target, duration: 1400 });
+    bearing: carHeading ?? map.getBearing(),
+    duration: firstMove ? 1200 : 850,
+    easeId: "driving-follow",
+    easing: (fraction) => fraction * (2 - fraction),
+  });
+}
+
+function resumeDrivingFollow() {
+  navCameraFollowing = true;
+  drivingCameraStarted = false;
+  updateDrivingView();
+}
+
+function pauseDrivingFollow() {
+  if (!navCameraFollowing) return;
+  navCameraFollowing = false;
+  updateDrivingView();
+}
+
+map.on("dragstart", pauseDrivingFollow);
+
+function createDrivingCar() {
+  const element = document.createElement("div");
+  element.className = "driving-car-marker";
+  element.setAttribute("aria-hidden", "true");
+  element.innerHTML = '<div class="driving-car"><svg viewBox="0 0 32 40"><path d="M16 2 6 9 4 33q0 5 5 5h14q5 0 5-5L26 9Z" fill="#1683f8" stroke="white" stroke-width="2.5"/><path d="M9 13h14l2 12H7Z" fill="#b9e3ff"/><path d="M10 29h12" stroke="#fff" stroke-width="2" stroke-linecap="round"/></svg></div>';
+  return element;
+}
+
+function renderDrivingCar() {
+  if (!carOverlay) {
+    const container = map.getContainer();
+    carOverlay = createDrivingCar();
+    carOverlay.classList.add("driving-car-overlay");
+    container.appendChild(carOverlay);
+    container.classList.add("has-driving-car");
+  }
+  carOverlay.hidden = !navCameraFollowing;
+  if (navCameraFollowing) {
+    carMarker?.remove();
+    carMarker = null;
+    return;
+  }
+  const position = [userPos.lon, userPos.lat];
+  if (carMarker) {
+    carMarker.setLngLat(position).setRotation(carHeading ?? map.getBearing());
   } else {
-    map.easeTo({
-      ...target,
-      duration: 1100,
-      easing: (fraction) => fraction * (2 - fraction),
-    });
+    carMarker = new maplibregl.Marker({
+      element: createDrivingCar(),
+      rotationAlignment: "map",
+      pitchAlignment: "viewport",
+      rotation: carHeading ?? map.getBearing(),
+    }).setLngLat(position).addTo(map);
   }
 }
 
-map.on("dragstart", () => {
-  if (navActive) {
-    navCameraFollowing = false;
-    updateDestinationMarker();
+function updateDrivingView() {
+  if (!navActive) return;
+  updateDestinationMarker();
+  if (!userPos) return;
+  if (Number.isFinite(gpsHeading)) {
+    carHeading = gpsHeading;
+    headingPosition = userPos;
+  } else if (headingPosition && distanceM(headingPosition, userPos) >= 8) {
+    carHeading = bearingDeg(headingPosition, userPos);
+    headingPosition = userPos;
+  } else if (carHeading == null && Date.now() - compassUpdatedAt < 5000) {
+    carHeading = compassHeading;
   }
-});
-
-function updateCarHeading() {
-  if (!carMarker) return;
-  const car = carMarker.getElement().querySelector(".driving-car");
-  car.style.transform = `rotate(${(carHeading ?? 0) - map.getBearing()}deg)`;
-  car.style.opacity = carHeading == null ? "0.7" : "1";
-}
-
-function animateDrivingCar(jump = false) {
-  if (!navActive || !userPos) return;
-  const next = { ...userPos };
-  if (!carMarker) {
-    const element = document.createElement("div");
-    element.className = "driving-car-marker";
-    element.innerHTML = '<div class="driving-car"><svg viewBox="0 0 32 40" aria-hidden="true"><path d="M16 2 6 9 4 33q0 5 5 5h14q5 0 5-5L26 9Z" fill="#1683f8" stroke="white" stroke-width="2.5"/><path d="M9 13h14l2 12H7Z" fill="#b9e3ff"/><path d="M10 29h12" stroke="#fff" stroke-width="2" stroke-linecap="round"/></svg></div>';
-    carMarker = new maplibregl.Marker({ element, anchor: "center", subpixelPositioning: true })
-      .setLngLat([next.lon, next.lat])
-      .addTo(map);
-  }
-  if (Number.isFinite(gpsHeading)) carHeading = gpsHeading;
-  else if (carPosition && distanceM(carPosition, next) > 8) carHeading = bearingDeg(carPosition, next);
-  else if (Date.now() - compassUpdatedAt < 5000) carHeading = compassHeading;
-  updateCarHeading();
-  cancelAnimationFrame(carFrame);
-  const from = carPosition ?? next;
-  const started = performance.now();
-  const duration = jump ? 0 : 1100;
-  const frame = (now) => {
-    const fraction = duration ? Math.min(1, (now - started) / duration) : 1;
-    const ease = fraction * (2 - fraction);
-    const current = {
-      lon: from.lon + (next.lon - from.lon) * ease,
-      lat: from.lat + (next.lat - from.lat) * ease,
-    };
-    carMarker.setLngLat([current.lon, current.lat]);
-    carPosition = current;
-    if (fraction < 1) carFrame = requestAnimationFrame(frame);
-  };
-  carFrame = requestAnimationFrame(frame);
+  headingPosition ??= userPos;
+  renderDrivingCar();
+  followDrivingCamera();
 }
 
 function hideDrivingCar() {
-  cancelAnimationFrame(carFrame);
+  carOverlay?.remove();
   carMarker?.remove();
+  carOverlay = null;
   carMarker = null;
-  carPosition = null;
+  headingPosition = null;
   carHeading = null;
+  map.getContainer().classList.remove("has-driving-car");
 }
 
-map.on("rotate", updateCarHeading);
-geolocate.on("geolocate", () => {
-  animateDrivingCar();
-  updateDestinationMarker();
-  followDrivingCamera();
-});
+geolocate.on("geolocate", updateDrivingView);
 
 const navPanel = document.createElement("div");
 navPanel.setAttribute("role", "status");
@@ -663,11 +673,7 @@ const recenterButton = document.createElement("button");
 recenterButton.type = "button";
 recenterButton.textContent = "Recenter";
 recenterButton.style.cssText = "padding:7px 10px;border:0;border-radius:6px;background:#2563eb;color:#fff";
-recenterButton.addEventListener("click", () => {
-  navCameraFollowing = true;
-  updateDestinationMarker();
-  followDrivingCamera(true);
-});
+recenterButton.addEventListener("click", resumeDrivingFollow);
 const voiceButton = document.createElement("button");
 voiceButton.type = "button";
 voiceButton.textContent = "Mute voice";
@@ -820,6 +826,7 @@ function setRouteData(coordinates, maneuvers, duration) {
   }
   spokenManeuver = -1;
   spokenApproach = -1;
+  offRouteSince = null;
 }
 
 async function fetchRoute(body, controller, sequence) {
@@ -841,38 +848,39 @@ async function fetchRoute(body, controller, sequence) {
   return (await response.json()).trip;
 }
 
-async function routeTo(destination) {
+async function routeTo(destination, { rerouting = false } = {}) {
   lastDest = destination;
   const sequence = ++routeSequence;
-  routeRequest?.abort();
+  routeRequest?.controller.abort();
+  const controller = new AbortController();
+  const request = { controller, rerouting };
+  routeRequest = request;
+  if (rerouting) lastRerouteAt = Date.now();
   gpsRetryButton.style.display = "none";
   info.style.display = "block";
-  info.textContent = "Getting location…";
-  const start = await getUserPosition();
-  if (sequence !== routeSequence) return;
-  if (!start) {
-    showLocationFailure();
-    return;
-  }
-  gpsRetryButton.style.display = "none";
-
-  const controller = new AbortController();
-  routeRequest = controller;
-  info.textContent = "Finding route…";
-
-  const body = {
-    locations: [start, { lat: destination.lat, lon: destination.lng }],
-    costing: "auto",
-    costing_options: {
-      auto: Object.fromEntries(
-        SETTING_DEFS.filter(({ costingOption }) => costingOption)
-          .map(({ key, costingOption }) => [costingOption, settings[key] ? 0 : 0.5]),
-      ),
-    },
-    units: "miles",
-  };
+  info.textContent = rerouting ? "Recalculating route…" : "Getting location…";
 
   try {
+    const start = await getUserPosition();
+    if (sequence !== routeSequence) return;
+    if (!start) {
+      showLocationFailure();
+      return;
+    }
+    gpsRetryButton.style.display = "none";
+    if (!rerouting) info.textContent = "Finding route…";
+    lastRouteRequestAt = Date.now();
+    const body = {
+      locations: [start, { lat: destination.lat, lon: destination.lng }],
+      costing: "auto",
+      costing_options: {
+        auto: Object.fromEntries(
+          SETTING_DEFS.filter(({ costingOption }) => costingOption)
+            .map(({ key, costingOption }) => [costingOption, settings[key] ? 0 : 0.5]),
+        ),
+      },
+      units: "miles",
+    };
     let trip = await fetchRoute(body, controller, sequence);
     if (sequence !== routeSequence) return;
     let coordinates = decodePolyline(trip.legs[0].shape);
@@ -919,16 +927,20 @@ async function routeTo(destination) {
       geometry: { type: "LineString", coordinates },
     });
     info.textContent = `${trip.summary.length.toFixed(1)} mi · ${Math.round(trip.summary.time / 60)} min${avoidanceNote}`;
+    routeRequest = null;
     if (navActive) updateNavigation();
   } catch (error) {
     if (sequence === routeSequence && error.name !== "AbortError") {
       info.textContent = PHONE_STATIC
         ? "Route unavailable. Check cellular data and try again."
         : "Route failed. Check Valhalla.";
-      if (navActive) navInstruction.textContent = info.textContent;
+      if (navActive) {
+        navInstruction.textContent = rerouting ? "Couldn’t recalculate route" : info.textContent;
+        if (rerouting) navDetails.textContent = "Will retry with the next available location updates";
+      }
     }
   } finally {
-    if (routeRequest === controller) routeRequest = null;
+    if (routeRequest === request) routeRequest = null;
   }
 }
 
@@ -957,7 +969,9 @@ gpsRetryButton.addEventListener("click", async () => {
 geolocate.on("geolocate", () => {
   gpsRetryButton.style.display = "none";
   if (!lastDest) info.style.display = "none";
-  if (lastDest && !routeShape.length && !routeRequest) routeTo(lastDest);
+  if (lastDest && !routeShape.length && !routeRequest && Date.now() - lastRouteRequestAt >= ROUTE_RETRY_MS) {
+    routeTo(lastDest);
+  }
 });
 
 function routeProgress(position) {
@@ -988,7 +1002,7 @@ function formatDistance(meters) {
   return meters < 160 ? `${Math.round(meters / 10) * 10} m` : `${(meters / 1609.34).toFixed(1)} mi`;
 }
 
-function updateNavigation(accuracy = 0) {
+function updateNavigation(fix) {
   if (!navActive) return;
   navPanel.style.display = "block";
   if (!userPos) {
@@ -1003,20 +1017,29 @@ function updateNavigation(accuracy = 0) {
   if (routeShape.length < 2) {
     navInstruction.textContent = routeRequest ? "Finding route…" : "Waiting for a route…";
     navDetails.textContent = "Keep location access on";
-    if (!routeRequest && lastDest && Date.now() - lastRerouteAt > 30000) {
-      lastRerouteAt = Date.now();
-      routeTo(lastDest);
-    }
     return;
   }
+  if (routeRequest?.rerouting) return;
+
   const progress = routeProgress(userPos);
-  const offRouteLimit = Math.max(80, accuracy * 2);
-  if (progress.offRoute > offRouteLimit && Date.now() - lastRerouteAt > 30000 && !routeRequest) {
-    lastRerouteAt = Date.now();
-    navInstruction.textContent = "Recalculating route…";
-    speak("Recalculating route", false, "rerouting");
-    routeTo(lastDest);
-    return;
+  if (fix) {
+    const accuracy = Number.isFinite(fix.coords.accuracy) ? fix.coords.accuracy : 30;
+    const offRouteLimit = Math.max(30, accuracy * 1.5);
+    if (progress.offRoute <= offRouteLimit) {
+      offRouteSince = null;
+    } else {
+      const fixTime = Number.isFinite(fix.timestamp) ? fix.timestamp : Date.now();
+      offRouteSince ??= fixTime;
+      if (fixTime - offRouteSince >= OFF_ROUTE_CONFIRMATION_MS) {
+        if (lastDest && !routeRequest && Date.now() - lastRerouteAt >= ROUTE_RETRY_MS) {
+          navInstruction.textContent = "Recalculating route…";
+          navDetails.textContent = "Finding directions from your current location";
+          speak("Recalculating route", false, "rerouting");
+          routeTo(lastDest, { rerouting: true });
+        }
+        return;
+      }
+    }
   }
 
   const nextIndex = routeManeuvers.findIndex((maneuver, index) =>
@@ -1060,7 +1083,7 @@ function updateNavigation(accuracy = 0) {
   }
 }
 
-geolocate.on("geolocate", (event) => updateNavigation(event.coords.accuracy));
+geolocate.on("geolocate", updateNavigation);
 
 function updateDestinationMarker() {
   if (!destMarker) return;
@@ -1076,14 +1099,13 @@ function startNavigation() {
   drivingCameraStarted = false;
   setMenuOpen(false);
   placeCard.style.display = "none";
-  updateDestinationMarker();
-  animateDrivingCar(true);
-  followDrivingCamera();
-  lastRerouteAt = Date.now();
+  if (!geolocateFollowing) geolocate.trigger();
+  updateDrivingView();
+  offRouteSince = null;
+  lastRerouteAt = -Infinity;
   spokenManeuver = -1;
   spokenApproach = -1;
   if (usingPrivateVoice()) playPrivateCue("start");
-  if (!geolocateFollowing) geolocate.trigger();
   if (!routeShape.length && !routeRequest && lastDest) routeTo(lastDest);
   updateNavigation();
 }
@@ -1517,7 +1539,7 @@ cancelButton.addEventListener("click", () => {
   navPanel.style.display = "none";
   stopVoice();
   routeSequence += 1;
-  routeRequest?.abort();
+  routeRequest?.controller.abort();
   routeRequest = null;
   lastDest = null;
   routeShape = [];

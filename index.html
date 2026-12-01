@@ -25,6 +25,12 @@
         background: #3296ff; box-shadow: 0 0 8px #3296ff;
       }
       .driving-car-marker { width: 46px; height: 46px; pointer-events: none; }
+      .driving-car-overlay {
+        position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); z-index: 1;
+      }
+      #map.has-driving-car .heading-marker,
+      #map.has-driving-car .maplibregl-user-location-dot,
+      #map.has-driving-car .maplibregl-user-location-accuracy-circle { visibility: hidden; }
       .driving-car-marker::before {
         content: ""; position: absolute; inset: 2px; border-radius: 50%;
         background: rgba(22, 131, 248, .2); animation: car-pulse 2s ease-out infinite;
