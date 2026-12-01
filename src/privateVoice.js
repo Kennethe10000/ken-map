@@ -106,9 +106,24 @@ export async function importStreetVoice(file, onProgress = () => {}) {
   let imported = 0;
   let batch = [];
   let receivedBytes = 0;
+  let jsonArray = false;
+  let arrayClosed = false;
   async function consume(line) {
-    if (!line.trim()) return;
-    const value = JSON.parse(line);
+    let item = line.trim();
+    if (!item) return;
+    if (item === "[") {
+      if (header || jsonArray) throw new Error("Invalid street voice file.");
+      jsonArray = true;
+      return;
+    }
+    if (item === "]") {
+      if (!jsonArray || !header || arrayClosed) throw new Error("Invalid street voice file.");
+      arrayClosed = true;
+      return;
+    }
+    if (arrayClosed) throw new Error("Invalid street voice file.");
+    if (jsonArray && item.endsWith(",")) item = item.slice(0, -1);
+    const value = JSON.parse(item);
     if (!header) {
       if (value.format !== "ken-map-street-voice-v1" || !Number.isSafeInteger(value.count)
           || value.count < 1 || value.count > 30_000) throw new Error("Invalid street voice file.");
@@ -144,7 +159,16 @@ export async function importStreetVoice(file, onProgress = () => {}) {
     pending += decoder.decode();
     await consume(pending);
     if (batch.length) await writeStreetBatch(batch);
-    if (!header || imported !== header.count) throw new Error("Street voice file is incomplete.");
+    if (!header || imported !== header.count || (jsonArray && !arrayClosed)) {
+      throw new Error("Street voice file is incomplete.");
+    }
+    if (header.cues) {
+      await savePrivateVoicePack(validateVoicePack({
+        format: "ken-map-voice-pack-v1",
+        name: header.name || "Private narrator NYC",
+        cues: header.cues,
+      }));
+    }
     await useStore("readwrite", (store) => store.put({
       name: String(header.name || "NYC street voice").slice(0, 60),
       count: imported,

@@ -444,10 +444,9 @@ loadStreetVoiceStatus().then((status) => {
   streetVoiceStatus.textContent = `${status.streetCount} NYC street names ready on this device.`;
 }).catch(() => { streetVoiceStatus.textContent = "Street voice could not be loaded."; });
 
-importStreetsInput.addEventListener("change", async () => {
-  const file = importStreetsInput.files?.[0];
-  if (!file) return;
+async function installStreetFile(file) {
   importStreetsButton.disabled = true;
+  importVoiceButton.disabled = true;
   removeStreetsButton.disabled = true;
   streetVoiceReady = false;
   try {
@@ -457,12 +456,34 @@ importStreetsInput.addEventListener("change", async () => {
     streetVoiceReady = true;
     removeStreetsButton.style.display = "inline-block";
     streetVoiceStatus.textContent = `${header.streetCount} NYC street names ready on this device.`;
+    if (header.cues) {
+      privateVoicePack = validateVoicePack(await loadPrivateVoicePack());
+      stopVoice();
+      selectedVoiceKey = PRIVATE_VOICE_KEY;
+      localStorage.setItem("ken-map-voice", selectedVoiceKey);
+      removeVoiceButton.style.display = "inline-block";
+      populateVoices();
+      privateVoiceStatus.textContent = "Private narrator selected.";
+    }
   } catch (error) {
     removeStreetsButton.style.display = "none";
     streetVoiceStatus.textContent = error.message || "Could not import street voice.";
+    throw error;
   } finally {
     importStreetsButton.disabled = false;
+    importVoiceButton.disabled = false;
     removeStreetsButton.disabled = false;
+  }
+}
+
+importStreetsInput.addEventListener("change", async () => {
+  const file = importStreetsInput.files?.[0];
+  if (!file) return;
+  try {
+    await installStreetFile(file);
+  } catch {
+    // installStreetFile reports the reason in the voice panel.
+  } finally {
     importStreetsInput.value = "";
   }
 });
@@ -482,6 +503,11 @@ importVoiceInput.addEventListener("change", async () => {
   const file = importVoiceInput.files?.[0];
   if (!file) return;
   try {
+    const beginning = (await file.slice(0, 512).text()).trimStart();
+    if (beginning.startsWith("[") || beginning.includes('"ken-map-street-voice-v1"')) {
+      await installStreetFile(file);
+      return;
+    }
     if (file.size > 8_000_000) throw new Error("Voice pack is too large.");
     const pack = validateVoicePack(JSON.parse(await file.text()));
     await savePrivateVoicePack(pack);
